@@ -3,8 +3,17 @@
 ## Current method
 
 RuntimeEvent records are grouped by trace, sequence, process, host, and clock.
-Within each group, adjacent semantic events define process-local StageWindows.
-The final event is a point window unless it carries a non-zero duration.
+Inside a group the events are ordered by timestamp with `event_id` as the
+tie-break, so the same evidence always produces the same windows. A
+`<stage>_start` event closes at the next `<stage>_end` event of the same trace
+body; intermediate events such as feedback or planner publishes belong to the
+running stage and never close it. When no matching end exists, or the event has
+no end event at all, the window is `timestamp_ns + duration_ns` from its own
+event. StageWindows are never extended to the next arbitrary event: a future
+event may belong to a different stage, and a missing closing event must remain
+visibly incomplete rather than becoming a valid long interval.
+`duration_ns = 0` means the duration was not supplied, so the window is a point
+and admits no system evidence.
 
 System evidence is admitted in this order:
 
@@ -12,7 +21,7 @@ System evidence is admitted in this order:
 2. clock domain must match;
 3. callback registration events resolve subscription, timer, or service identity;
 4. topology metadata and ROS infrastructure callbacks remain background;
-5. timestamp must fall inside a StageWindow for the same PID;
+5. timestamp must fall inside a measured StageWindow for the same PID;
 6. an exact TID match outranks a PID-only match;
 7. equal best candidates from different trace/stage targets are `ambiguous`;
 8. no candidate is `unmatched` background evidence.

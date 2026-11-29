@@ -278,6 +278,32 @@ class StageWindowTest(unittest.TestCase):
             [("start-1", "start-1"), ("start-2", "end-2")],
         )
 
+    def test_same_timestamp_starts_pair_deterministically(self) -> None:
+        # Two starts share a timestamp, so which one pairs with which end must
+        # not depend on the order they happen to be recorded in.
+        runtime = [
+            event("b-start", source="runtime_event", timestamp_ns=100, pid=10, tid=11,
+                  trace_id="trace-a", sequence_id=1, stage="planner_process_start"),
+            event("a-start", source="runtime_event", timestamp_ns=100, pid=10, tid=11,
+                  trace_id="trace-a", sequence_id=1, stage="planner_process_start"),
+            event("end-1", source="runtime_event", timestamp_ns=200, pid=10, tid=11,
+                  trace_id="trace-a", sequence_id=1, stage="planner_process_end"),
+            event("end-2", source="runtime_event", timestamp_ns=300, pid=10, tid=11,
+                  trace_id="trace-a", sequence_id=1, stage="planner_process_end"),
+        ]
+
+        windows = build_stage_windows(runtime)
+        by_start = {w.start_event_id: w.end_event_id for w in windows}
+
+        self.assertEqual(by_start["a-start"], "end-2")
+        self.assertEqual(by_start["b-start"], "end-1")
+        # Rebuilding from the same evidence must produce the same pairing.
+        again = build_stage_windows(runtime)
+        self.assertEqual(
+            [(w.start_event_id, w.end_event_id) for w in again],
+            [(w.start_event_id, w.end_event_id) for w in windows],
+        )
+
     def test_unmeasured_stage_does_not_absorb_a_system_event(self) -> None:
         # duration_ns=0 means "not measured", so a system event at the same
         # timestamp must not be reported as an association hit.

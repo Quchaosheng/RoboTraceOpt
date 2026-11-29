@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import groupby
+from itertools import groupby, pairwise
 from typing import Iterable
 
 from diagnosis.schema import NormalizedEvent
@@ -57,10 +57,23 @@ def build_stage_windows(events: Iterable[NormalizedEvent]) -> list[StageWindow]:
 
     windows: list[StageWindow] = []
     for _, grouped in groupby(
-        sorted(runtime_events, key=lambda item: (*event_key(item), item.timestamp_ns)),
+        sorted(
+            runtime_events,
+            key=lambda item: (*event_key(item), item.timestamp_ns, item.event_id),
+        ),
         key=event_key,
     ):
         process_events = list(grouped)
+        # The order inside a group decides how starts pair with ends, so it must
+        # be total and stable: same-timestamp events are tie-broken by event_id,
+        # and a regression in that ordering has to fail loudly instead of
+        # silently producing different windows across runs.
+        for previous, event in pairwise(process_events):
+            if (event.timestamp_ns, event.event_id) < (
+                previous.timestamp_ns,
+                previous.event_id,
+            ):
+                raise ValueError(f"non-monotonic stage events: {event.trace_id}")
         end_by_start = _pair_explicit_end_events(process_events)
         for index, start_event in enumerate(process_events):
             paired_end = end_by_start.get(index)

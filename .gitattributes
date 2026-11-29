@@ -1,3 +1,8 @@
 *.sh text eol=lf
 *.json text eol=lf
 docs/evidence/x5-physical-can-smoke-20260727/evidence/can_interface_details.txt -whitespace
+
+# Public evidence packages are verified byte-for-byte against SHA256SUMS.txt,
+# so they must be stored and checked out verbatim. Without `-text` a checkout
+# with core.autocrlf=true rewrites their line endings and every digest breaks.
+docs/evidence/** -text -diff
