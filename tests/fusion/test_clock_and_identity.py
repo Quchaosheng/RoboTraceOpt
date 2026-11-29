@@ -2,6 +2,7 @@ import json
 import hashlib
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,13 +23,14 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 FUSION_FIXTURE_ROOT = REPOSITORY_ROOT / "tests" / "fixtures" / "fusion"
 
 
+@unittest.skipUnless(os.name == "posix", "requires POSIX monotonic clock")
 class ClockCalibrationTest(unittest.TestCase):
     def test_cli_writes_local_alignment_report(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             output = Path(temporary_directory) / "clock.json"
             subprocess.run(
                 [
-                    "python3",
+                    sys.executable,
                     "-m",
                     "diagnosis.adapters.clock_calibration",
                     "--host-id",
@@ -101,6 +103,7 @@ class ClockCalibrationTest(unittest.TestCase):
         self.assertEqual(report.reason_code, "clock_error_over_tolerance")
 
 
+@unittest.skipUnless(os.name == "posix", "requires /proc process identity")
 class ProcessManifestTest(unittest.TestCase):
     def test_wsl_single_level_pid_namespace_is_not_ebpf_comparable(self) -> None:
         status, reason = assess_ebpf_identity_status(
@@ -122,7 +125,7 @@ class ProcessManifestTest(unittest.TestCase):
             )
             result = subprocess.run(
                 [
-                    "python3",
+                    sys.executable,
                     "scripts/capture_process_manifest.py",
                     "--runtime-events",
                     str(runtime_events),
@@ -210,7 +213,7 @@ class ProcessManifestTest(unittest.TestCase):
             )
             subprocess.run(
                 [
-                    "python3",
+                    sys.executable,
                     "scripts/capture_process_manifest.py",
                     "--runtime-events",
                     str(runtime_events),
@@ -228,6 +231,7 @@ class ProcessManifestTest(unittest.TestCase):
         self.assertEqual(manifest["processes"][0]["node"], "/test_runner")
         self.assertEqual(manifest["processes"][0]["pid"], os.getpid())
 
+    @unittest.skipUnless(os.name == "posix", "requires /proc process identity")
     def test_captures_threads_start_time_executable_and_git_commit(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             proc_root = Path(temporary_directory)

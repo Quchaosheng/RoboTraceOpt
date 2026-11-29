@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -104,7 +105,7 @@ class EbpfAdapterTest(unittest.TestCase):
 
             subprocess.run(
                 [
-                    "python3",
+                    sys.executable,
                     "-m",
                     "diagnosis.adapters.ebpf_adapter",
                     "--input",

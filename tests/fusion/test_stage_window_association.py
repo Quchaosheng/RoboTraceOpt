@@ -1,6 +1,7 @@
 import unittest
 import json
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -487,7 +488,7 @@ class AssociationTest(unittest.TestCase):
 
             subprocess.run(
                 [
-                    "python3",
+                    sys.executable,
                     "-m",
                     "diagnosis.evidence_graph.association_report",
                     "--runtime",

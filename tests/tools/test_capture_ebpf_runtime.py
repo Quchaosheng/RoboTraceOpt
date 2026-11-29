@@ -1,7 +1,9 @@
 import unittest
 import subprocess
 import json
+import os
 import signal
+import sys
 import tempfile
 from pathlib import Path
 
@@ -77,7 +79,7 @@ class CaptureEbpfRuntimeTest(unittest.TestCase):
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             result = subprocess.run(
                 [
-                    "python3",
+                    sys.executable,
                     "scripts/capture_ebpf_runtime.py",
                     "--process-manifest",
                     str(manifest_path),
@@ -112,7 +114,7 @@ class CaptureEbpfRuntimeTest(unittest.TestCase):
 
     def test_direct_script_entrypoint_loads_repository_modules(self) -> None:
         result = subprocess.run(
-            ["python3", "scripts/capture_ebpf_runtime.py", "--help"],
+            [sys.executable, "scripts/capture_ebpf_runtime.py", "--help"],
             cwd=REPOSITORY_ROOT,
             capture_output=True,
             text=True,
@@ -322,6 +324,7 @@ class CaptureEbpfRuntimeTest(unittest.TestCase):
         self.assertEqual(collector.signals, [])
         self.assertFalse(collector.killed)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signal handling")
     def test_escalates_to_sigint_then_sigterm_then_sigkill(self) -> None:
         cases = (
             (signal.SIGINT, [signal.SIGINT]),
@@ -354,6 +357,7 @@ class CaptureEbpfRuntimeTest(unittest.TestCase):
         self.assertTrue(collector.killed)
         self.assertTrue(collector.reaped)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signal handling")
     def test_forced_termination_never_becomes_qualified_evidence(self) -> None:
         # SIGKILL reaps partial output, but the return code fails the capture gate.
         collector = _FakeCollector(exits_on=None)

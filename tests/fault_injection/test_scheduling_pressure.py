@@ -20,6 +20,10 @@ from experiments.fault_injection.scheduling_pressure import (
 from scripts import run_fault_condition
 
 
+if os.name != "posix":  # pragma: no cover - /proc, affinity and job control only
+    raise unittest.SkipTest("this suite drives POSIX-only process control")
+
+
 class SchedulingPressureTest(unittest.TestCase):
     def test_selects_the_highest_allowed_cpu(self) -> None:
         self.assertEqual(select_target_cpu({2, 5, 3}), 5)

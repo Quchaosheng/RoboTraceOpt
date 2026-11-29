@@ -2,6 +2,7 @@ import unittest
 import tempfile
 import subprocess
 import json
+import os
 import inspect
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +21,10 @@ from scripts.run_fault_condition import (
     validate_fault_output,
     validate_formal_qualification,
 )
+
+
+if os.name != "posix":  # pragma: no cover - bash/lttng fault tooling only
+    raise unittest.SkipTest("this suite drives POSIX-only fault injection tooling")
 
 
 class FaultRegistryTest(unittest.TestCase):

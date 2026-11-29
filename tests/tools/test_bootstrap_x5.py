@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import unittest
@@ -6,6 +7,9 @@ from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 BASH = Path(shutil.which("bash") or "/bin/bash")
+
+if os.name != "posix":  # pragma: no cover - apt/lttng bootstrap tooling only
+    raise unittest.SkipTest("this suite drives POSIX-only bootstrap tooling")
 
 
 class BootstrapX5Test(unittest.TestCase):

@@ -52,16 +52,16 @@ class CollectorLifecycleTest(unittest.TestCase):
         self.assertEqual(
             argv,
             [
-                "/usr/bin/python3",
-                "/repo/scripts/capture_ebpf_runtime.py",
+                str(Path("/usr/bin/python3")),
+                str(Path("/repo/scripts/capture_ebpf_runtime.py")),
                 "--process-manifest",
-                "/case/process_manifest.json",
+                str(Path("/case/process_manifest.json")),
                 "--duration",
                 "5.125",
                 "--output",
-                "/case/ebpf_events.jsonl",
+                str(Path("/case/ebpf_events.jsonl")),
                 "--summary-output",
-                "/case/ebpf_capture_summary.json",
+                str(Path("/case/ebpf_capture_summary.json")),
             ],
         )
         self.assertNotIn("shell=True", argv)

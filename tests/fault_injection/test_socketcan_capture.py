@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,10 @@ from experiments.fault_injection.socketcan_capture import (
     wait_for_responder_ready,
 )
 from scripts import run_fault_condition
+
+if os.name != "posix":  # pragma: no cover - candump/vcan capture tooling only
+    raise unittest.SkipTest("this suite drives POSIX-only CAN capture tooling")
+
 
 
 class FakeProcess:
