@@ -7,6 +7,15 @@
 零第三方依赖：C++20 标准库 + 一套 Linux CO-RE 的 C 源码，无 cmake/cargo/网络也能用
 `build.sh` 一键编译并跑完全部测试。
 
+## 分层（4 层，每层都能单独验证）
+
+| 层 | 职责 | 代码 | 怎么验证 |
+|---|---|---|---|
+| 采集层 | 内核探针 → ringbuf 事件（`sched_switch` / 直接回收 / CAN 发送） | `bpf/robo_causal.bpf.c` | **需 Linux + libbpf**，本机未编译 |
+| 关联层 | 乱序事件 → 7 跳单帧路径，缺跳/倒序判 incomplete | `causal_dag.hpp` | `test_all.cpp` |
+| 判定层 | 次序统计量证据门禁 + 跨钟源线性回归 | `admission_gate.hpp` / `clock_regress.hpp` | 单测 + CLI 四分支 |
+| 导出层 | Perfetto 兼容 JSON（切片 + flow 因果连线） | `trace_json.hpp` | `--trace` + `json.load` |
+
 ## 架构
 
 ```
