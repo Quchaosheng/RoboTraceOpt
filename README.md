@@ -42,6 +42,7 @@
 ```
 
 `build.sh` 用 `/usr/bin/clang++` 直编，`-std=c++20 -O2 -Wall -Wextra -Werror`，零告警。
+`.github/workflows/ci.yml` 在 ubuntu-24.04 + clang 上跑同一条脚本，外加门禁四分支冒烟与轨迹 JSON 校验。
 `CMakeLists.txt` 只给 CI / Linux 用（本机没有 cmake，未验证）：
 
 ```bash

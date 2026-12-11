@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 clang（与本机验证用的编译器保持一致）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: 编译 + 跑 19 项断言
+        run: CXX=clang++ ./build.sh
+
+      - name: 门禁四分支冒烟（证据不足分支退出码必须是 2）
+        run: |
+          ./build/rtopt_cli --synthetic --profile nominal | tail -2
+          ./build/rtopt_cli --synthetic --profile cache | tail -2
+          ./build/rtopt_cli --synthetic --profile preempt | tail -2
+          set +e
+          ./build/rtopt_cli --synthetic --frames 200 > /dev/null
+          rc=$?
+          set -e
+          test "$rc" -eq 2 || { echo "证据不足应返回 2，实际 $rc"; exit 1; }
+
+      - name: 轨迹 JSON 必须可解析
+        run: |
+          ./build/rtopt_cli --synthetic --trace /tmp/trace.json > /dev/null
+          python3 -c "import json; d=json.load(open('/tmp/trace.json')); print('traceEvents', len(d['traceEvents']))"
+
+      - name: 1kHz 抖动压测（Linux 上走 SCHED_FIFO 分支）
+        run: ./build/chaos_bench --seconds 1
+
+      - name: 检查没有残留的占位实现
+        run: |
+          if grep -rn --include='*.hpp' --include='*.cpp' --include='*.c' -E '\bTODO\b|\bFIXME\b' .; then
+            echo "发现 TODO/FIXME，提交前必须清掉"
+            exit 1
+          fi
