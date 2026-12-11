@@ -41,8 +41,8 @@ static unsigned long long read_drops(struct robo_causal_bpf *skel) {
     if (vals == NULL) return 0;
     __u32 key = 0;
     unsigned long long total = 0;
-    if (bpf_map__lookup_elem(skel->maps.robo_drops, &key, sizeof(key), vals,
-                             (uint32_t)(ncpu * (int)sizeof(uint64_t))) == 0) {
+    const int fd = bpf_map__fd(skel->maps.robo_drops);
+    if (fd >= 0 && bpf_map_lookup_elem(fd, &key, vals) == 0) {
         for (int i = 0; i < ncpu; ++i) total += vals[i];
     }
     free(vals);
