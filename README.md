@@ -11,7 +11,7 @@
 
 | 层 | 职责 | 代码 | 怎么验证 |
 |---|---|---|---|
-| 采集层 | 内核探针 → ringbuf 事件（`sched_switch` / 直接回收 / CAN 发送） | `bpf/robo_causal.bpf.c` | **需 Linux + libbpf**，本机未编译 |
+| 采集层 | 内核探针 → ringbuf 事件（`sched_switch` / 直接回收 / CAN 发送） | `bpf/robo_causal.bpf.c` + `bpf/loader/` | **需 Linux + libbpf**，本机未编译；`make` 一键构建 |
 | 关联层 | 乱序事件 → 7 跳单帧路径，缺跳/倒序判 incomplete | `causal_dag.hpp` | `test_all.cpp` |
 | 判定层 | 次序统计量证据门禁 + 跨钟源线性回归 | `admission_gate.hpp` / `clock_regress.hpp` | 单测 + CLI 四分支 |
 | 导出层 | Perfetto 兼容 JSON（切片 + flow 因果连线） | `trace_json.hpp` | `--trace` + `json.load` |
@@ -112,7 +112,7 @@ include/robotrace/   6 个纯头文件库（event / histogram / clock_regress / 
                      causal_dag / trace_json）—— 全部 header-only，无 .cpp
 src/                 rtopt_cli（采集→报告→Perfetto）、chaos_bench（1kHz 抖动 A/B）
 tests/test_all.cpp   19 项自写断言，零测试框架
-bpf/                 Linux CO-RE 探针源码 + 构建说明（本机不参与编译）
+bpf/                 Linux CO-RE 探针源码 + 用户态 loader + Makefile（本机不参与编译）
 docs/DESIGN.md       7 跳为什么这么切、门禁为什么用次序统计量、sched_ext 6.12+ 与 5.15 回退
 ```
 

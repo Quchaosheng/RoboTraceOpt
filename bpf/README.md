@@ -48,4 +48,15 @@ GPU 硬件时钟同理由 GPU 侧 API 读出后一起喂给回归。
 - `can_send` 是 kprobe，不是稳定 ABI：内核改签名就要改这里，CO-RE 只解决结构体布局。
 - ringbuf 满了会丢事件；用户态必须把 `bpf_ringbuf` 丢包数计入 `WindowStats::ringbuf_drops`，
   否则门禁会给出假阳性结论。
-- 本仓库没有 loader：`bpf/` 只到 `.bpf.o` + skeleton 为止，加载与读 ringbuf 属于部署侧。
+- 丢包由内核侧计数：`emit()` 里 ringbuf 满了会累加 `robo_drops`（per-cpu 数组），
+  `loader/robo_loader` 退出时汇总打印，直接对应 `WindowStats::ringbuf_drops`。
+
+## 一键构建 + 运行
+
+```bash
+make                # vmlinux.h → .bpf.o → skeleton → loader/robo_loader
+sudo ./loader/robo_loader     # Ctrl-C 停止并打印四类事件计数与丢包数
+```
+
+`loader/robo_loader.c` 是用户态 loader：skeleton 加载、attach 四个探针、`ring_buffer__poll`
+消费事件。它只做采集，不做归因——归因在 C++ 侧（`causal_dag` + `admission_gate`）。

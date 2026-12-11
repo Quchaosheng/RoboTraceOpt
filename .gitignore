@@ -1,3 +1,7 @@
 build/
 *.o
 trace.json
+bpf/vmlinux.h
+bpf/*.bpf.o
+bpf/*.skel.h
+bpf/loader/robo_loader

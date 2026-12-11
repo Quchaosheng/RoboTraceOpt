@@ -27,10 +27,24 @@ struct {
     __uint(max_entries, RINGBUF_SIZE);
 } robo_events SEC(".maps");
 
+// ringbuf 满时的丢包计数：用户态必须把它计入 WindowStats::ringbuf_drops，
+// 否则门禁会拿残缺证据给出假阳性结论。
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} robo_drops SEC(".maps");
+
 static __always_inline void emit(__u32 kind, __u32 pid, __u32 frame_hint) {
     struct robo_event *e = bpf_ringbuf_reserve(&robo_events, sizeof(*e), 0);
     if (!e) {
-        return;  // 满则丢；丢包数由用户态计数并直接判 InsufficientEvidence
+        __u32 key = 0;
+        __u64 *lost = bpf_map_lookup_elem(&robo_drops, &key);
+        if (lost) {
+            __sync_fetch_and_add(lost, 1);
+        }
+        return;
     }
     e->mono_ns = bpf_ktime_get_ns();
     e->pid = pid;
