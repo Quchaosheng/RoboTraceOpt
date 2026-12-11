@@ -54,12 +54,12 @@ void test_gate() {
     PASS("gate: refuted at the 50us boundary");
 
     WindowStats few = ok;
-    few.samples = kMinSamplesForP9999 - 1;  // 29956
+    few.samples = kMinSamplesForP9999 - 1;  // 29955
     CHECK(evaluate(few) == Verdict::InsufficientEvidence);
     WindowStats enough = ok;
-    enough.samples = kMinSamplesForP9999;  // 29957
+    enough.samples = kMinSamplesForP9999;  // 29956
     CHECK(evaluate(enough) == Verdict::ConfirmedSchedulerPreemption);
-    PASS("gate: kMinSamplesForP9999 boundary 29956/29957");
+    PASS("gate: kMinSamplesForP9999 boundary 29955/29956");
 
     WindowStats dropped = ok;
     dropped.ringbuf_drops = 1;
@@ -72,7 +72,7 @@ void test_gate() {
     CHECK(evaluate(skew_ok) != Verdict::InsufficientEvidence);
     PASS("gate: drops and clock skew force InsufficientEvidence");
 
-    CHECK(kMinSamplesForP9999 == 29957);
+    CHECK(kMinSamplesForP9999 == 29956);
     CHECK(std::string(verdict_name(Verdict::RefutedNominal)) == "RefutedNominal");
     PASS("gate: constant and names");
 }
@@ -153,6 +153,39 @@ std::vector<Event> make_frame(std::uint32_t fid, std::uint64_t base, int drop_ho
     return ev;
 }
 
+void test_gate_derivation() {
+    // 样本量阈值必须由"尾部概率 + 置信度"推出来，而不是拍一个常数
+    CHECK(min_samples_for(1e-4, 0.95) == 29956);
+    CHECK(min_samples_for(1e-2, 0.95) == 299);
+    CHECK(min_samples_for(1e-3, 0.95) > min_samples_for(1e-2, 0.95));
+    CHECK(min_samples_for(0.0, 0.95) == 0);
+
+    WindowStats small;
+    small.samples = 1000;
+    small.p9999_jitter_ns = 1000;
+    CHECK(evaluate(small) == Verdict::InsufficientEvidence);
+    CHECK(evaluate(small, 1000) == Verdict::RefutedNominal);  // 自定义阈值下样本够
+    PASS("gate: sample threshold derived from tail probability and confidence");
+}
+
+void test_clock_robust() {
+    std::vector<std::uint64_t> raw(200);
+    std::vector<std::uint64_t> gpu(200);
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        raw[i] = 1000000000ULL + static_cast<std::uint64_t>(i) * 1000000ULL;
+        gpu[i] = raw[i] + ((i % 20 == 7) ? 500000ULL : 0ULL);  // 5% 的点被尖峰打偏 500us
+    }
+    const ClockFit plain = fit_clock(raw.data(), gpu.data(), raw.size());
+    const ClockFit robust = fit_clock_robust(raw.data(), gpu.data(), raw.size());
+
+    CHECK(plain.max_residual_ns > 100000.0);   // 普通最小二乘被尖峰拖歪
+    CHECK(robust.outliers_removed > 0);
+    CHECK(robust.max_residual_ns < 1.0);
+    CHECK(std::fabs(robust.slope - 1.0) < 1e-9);
+    CHECK(std::fabs(robust.intercept_ns) < 1.0);
+    PASS("clock: robust fit rejects spikes and keeps the slope exact");
+}
+
 void test_dag() {
     std::vector<Event> ev = make_frame(7, 1000, -1, -1);
     ev.push_back(Event{9, 7, 42, 1, Hop::CamSof});  // 重复 hop，帧 7 因此不完整
@@ -225,7 +258,9 @@ void test_trace() {
 
 int main() {
     test_gate();
+    test_gate_derivation();
     test_histogram();
+    test_clock_robust();
     test_clock_fit();
     test_dag();
     test_trace();

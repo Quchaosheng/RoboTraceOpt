@@ -43,7 +43,7 @@
 ## 构建与验证
 
 ```bash
-./build.sh                                        # 编译三个二进制 + 跑 19 项测试
+./build.sh                                        # 编译三个二进制 + 跑 21 项断言
 ./build/rtopt_cli --synthetic --trace /tmp/trace.json
 ./build/rtopt_cli --synthetic --profile cache      # 演示"零抢占但 IPC 掉"的缓存污染结论
 ./build/rtopt_cli --events in.csv --trace /tmp/trace.json   # CSV: ts_ns,frame_id,pid,cpu,hop
@@ -65,9 +65,9 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build
 | `--synthetic --profile nominal` | 30380 帧，P99.99 = 22.4 µs | `RefutedNominal` | 0 |
 | `--synthetic --profile cache` | 0.2% 帧 +200 µs，零抢占，IPC 2.20→0.85 | `ConfirmedCacheContention` | 0 |
 | `--synthetic --profile preempt` | 同上尾延迟，另加 1200 次抢占 | `ConfirmedSchedulerPreemption` | 0 |
-| `--synthetic --frames 200` | 196 个窗口 < 29957 | `InsufficientEvidence` | 2 |
+| `--synthetic --frames 200` | 196 个窗口 < 29956 | `InsufficientEvidence` | 2 |
 
-`InsufficientEvidence` 的退出码是 `2`：1-1e-4 分位在 95% 置信度下至少需要 29957 个窗口，
+`InsufficientEvidence` 的退出码是 `2`：1-1e-4 分位在 95% 置信度下至少需要 29956 个窗口，
 样本不够时门禁必须回答"不知道"，而不是拿 196 个样本外推 P99.99。默认合成数据给 31000 帧，
 就是为了让第一次运行落在确定结论上；`--frames 200` 用来看"证据不足"这条分支。
 
@@ -77,7 +77,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build
 
 | 组件 | 状态 | 证据 |
 | --- | --- | --- |
-| `./build.sh` + 测试 | **已验证** | Apple clang 21 / macOS arm64，零告警，`ALL PASS (19 checks)` |
+| `./build.sh` + 测试 | **已验证** | Apple clang 21 / macOS arm64，零告警，`ALL PASS (21 checks)` |
 | `rtopt_cli --synthetic` | **已验证** | 默认 31000 帧 → 30380 complete / 620 incomplete（合成器每 50 帧丢一跳） |
 | `rtopt_cli --trace` | **已验证** | 截前 200 帧 → 277 KB / 3788 个 `traceEvents`，`json.load` 通过 |
 | `rtopt_cli --events` | **已验证** | 手写 9 行 CSV → 1 complete / 1 incomplete |
@@ -111,7 +111,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build
 include/robotrace/   6 个纯头文件库（event / histogram / clock_regress / admission_gate /
                      causal_dag / trace_json）—— 全部 header-only，无 .cpp
 src/                 rtopt_cli（采集→报告→Perfetto）、chaos_bench（1kHz 抖动 A/B）
-tests/test_all.cpp   19 项自写断言，零测试框架
+tests/test_all.cpp   21 项自写断言，零测试框架
 bpf/                 Linux CO-RE 探针源码 + 用户态 loader + Makefile（本机不参与编译）
 docs/DESIGN.md       7 跳为什么这么切、门禁为什么用次序统计量、sched_ext 6.12+ 与 5.15 回退
 ```
