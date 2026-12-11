@@ -125,6 +125,14 @@ void write_trace(const char* path, std::vector<Event>& events, std::size_t max_f
         while (j < events.size() && events[j].frame_id == events[i].frame_id) {
             ++j;
         }
+        // 每帧一条计数器：总时延曲线（Perfetto 里画成折线，比切片更容易看趋势）
+        if (j > i) {
+            w.counter("frame_latency_us", events[i].ts_ns / 1000,
+                      static_cast<double>(events[j - 1].ts_ns - events[i].ts_ns) / 1000.0, 0);
+            if (j - i != robotrace::kHopCount) {
+                w.instant("incomplete_frame", events[i].ts_ns / 1000, 0);
+            }
+        }
         for (std::size_t k = i; k < j; ++k) {
             ++traced_events;
             const Event& e = events[k];

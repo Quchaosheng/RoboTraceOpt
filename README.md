@@ -14,7 +14,8 @@
 | 采集层 | 内核探针 → ringbuf 事件（`sched_switch` / 直接回收 / CAN 发送） | `bpf/robo_causal.bpf.c` + `bpf/loader/` | **需 Linux + libbpf**，本机未编译；`make` 一键构建 |
 | 关联层 | 乱序事件 → 7 跳单帧路径，缺跳/倒序判 incomplete | `causal_dag.hpp` | `test_all.cpp` |
 | 判定层 | 次序统计量证据门禁 + 跨钟源线性回归 | `admission_gate.hpp` / `clock_regress.hpp` | 单测 + CLI 四分支 |
-| 导出层 | Perfetto 兼容 JSON（切片 + flow 因果连线） | `trace_json.hpp` | `--trace` + `json.load` |
+| 导出层 | Perfetto 兼容 JSON（切片 / 因果连线 / 计数器 / 瞬时事件四种） | `trace_json.hpp` | `--trace` + `json.load` |
+| PMU 采集 | `perf_event_open` 读 cycles / instructions / LLC-miss → IPC | `tools/perf_collector.c` | **需 Linux + root**，本机未编译 |
 
 ## 架构
 
@@ -70,6 +71,20 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build
 `InsufficientEvidence` 的退出码是 `2`：1-1e-4 分位在 95% 置信度下至少需要 29956 个窗口，
 样本不够时门禁必须回答"不知道"，而不是拿 196 个样本外推 P99.99。默认合成数据给 31000 帧，
 就是为了让第一次运行落在确定结论上；`--frames 200` 用来看"证据不足"这条分支。
+
+### 轨迹里的四种事件
+
+| ph | 用途 | 本仓怎么用 |
+|---|---|---|
+| `X` | 切片（有起止） | 每跳一个 |
+| `s` / `f` | 因果连线 | 同帧相邻两跳之间 |
+| `C` | 计数器（画成曲线） | 每帧 `frame_latency_us`，可再挂 `llc_miss_rate` |
+| `i` | 瞬时事件 | 缺跳帧打一个 `incomplete_frame` |
+
+200 帧的默认轨迹：1396 个切片 + 2392 个 flow + 200 个计数器 + 4 个瞬时事件。
+
+`tools/perf_collector.c` 是 Linux 上的硬件 PMU 采集器，输出 IPC 直接喂给
+`WindowStats::stressed_ipc`——否则那个字段只能手填，而手填的数字经不起追问。
 
 `--frames` 与 `--profile` 都是合成器开关，只影响 `--synthetic`，不影响真实 CSV 采集路径。
 

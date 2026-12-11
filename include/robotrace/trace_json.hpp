@@ -5,7 +5,11 @@
 
 namespace robotrace {
 
-// 生成 Perfetto 可加载的 JSON：切片 ph=X，因果连线 ph=s/f。
+// 生成 Perfetto 可加载的 JSON：
+//   切片 ph=X（有起止）、因果连线 ph=s/f（跨层箭头）、
+//   计数器 ph=C（带宽/温度/队列深度这类连续量，在 Perfetto 里画成曲线）、
+//   瞬时事件 ph=i（打点，如"ESTOP 触发"）。
+// 四种事件覆盖了实际排障需要的全部形态。
 class TraceWriter {
  public:
     void slice(const char* name, std::uint64_t ts_us, std::uint64_t dur_us, std::int32_t tid) {
@@ -27,6 +31,35 @@ class TraceWriter {
 
     void flow_finish(std::uint64_t ts_us, std::int32_t tid, std::uint32_t bind_id) {
         flow('f', ts_us, tid, bind_id);
+    }
+
+    // 计数器：同一 name 的连续采样会在 Perfetto 里连成一条曲线。
+    // 适合放带宽占用、温度、队列深度、LLC miss 率这类"随时间变化的量"。
+    void counter(const char* name, std::uint64_t ts_us, double value, std::int32_t tid) {
+        comma();
+        body_ += "{\"name\":\"";
+        append_escaped(body_, name);
+        body_ += "\",\"ph\":\"C\",\"ts\":";
+        body_ += std::to_string(ts_us);
+        body_ += ",\"pid\":1,\"tid\":";
+        body_ += std::to_string(tid);
+        body_ += ",\"args\":{\"";
+        append_escaped(body_, name);
+        body_ += "\":";
+        body_ += format_number(value);
+        body_ += "}}";
+    }
+
+    // 瞬时事件：没有时长，只标一个时刻。用于"状态切换""急停锁存"这类离散点。
+    void instant(const char* name, std::uint64_t ts_us, std::int32_t tid) {
+        comma();
+        body_ += "{\"name\":\"";
+        append_escaped(body_, name);
+        body_ += "\",\"ph\":\"i\",\"s\":\"t\",\"ts\":";
+        body_ += std::to_string(ts_us);
+        body_ += ",\"pid\":1,\"tid\":";
+        body_ += std::to_string(tid);
+        body_ += '}';
     }
 
     std::string finish() { return std::string("{\"traceEvents\":[").append(body_).append("]}"); }
@@ -53,6 +86,14 @@ class TraceWriter {
         body_ += ",\"pid\":1,\"tid\":";
         body_ += std::to_string(tid);
         body_ += '}';
+    }
+
+    // 数字格式化：避免 std::to_string 把 double 打成 6 位小数或 nan/inf 进 JSON。
+    static std::string format_number(double v) {
+        if (v != v || v > 1e300 || v < -1e300) return "0";  // NaN/Inf 不能进 JSON
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%.6g", v);
+        return std::string(buf);
     }
 
     // 控制字符也走 \u00XX：JSON 里不允许出现裸换行。

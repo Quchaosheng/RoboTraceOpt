@@ -249,6 +249,27 @@ void test_trace() {
     CHECK(j.find("\\u000a") != std::string::npos);
     PASS("trace: prefetto-compatible json, escaping, flows");
 
+    // 计数器与瞬时事件
+    TraceWriter rich;
+    rich.slice("cam_sof", 100, 5, 0);
+    rich.counter("frame_latency_us", 100, 22.5, 0);
+    rich.counter("llc_miss_rate", 100, 0.75, 1);
+    rich.instant("incomplete_frame", 200, 0);
+    const std::string rj = rich.finish();
+    CHECK(rj.find("\"ph\":\"C\"") != std::string::npos);
+    CHECK(rj.find("\"ph\":\"i\"") != std::string::npos);
+    CHECK(rj.find("frame_latency_us\":22.5") != std::string::npos);
+    CHECK(rj.find("llc_miss_rate\":0.75") != std::string::npos);
+    CHECK(rj.find("incomplete_frame") != std::string::npos);
+    // NaN / Inf 不能进 JSON
+    TraceWriter bad;
+    bad.counter("nan_guard", 1, std::nan(""), 0);
+    bad.counter("inf_guard", 1, 1e308 * 10, 0);
+    const std::string bj = bad.finish();
+    CHECK(bj.find("nan") == std::string::npos || bj.find("\"nan_guard\":0") != std::string::npos);
+    CHECK(bj.find("inf") == std::string::npos || bj.find("\"inf_guard\":0") != std::string::npos);
+    PASS("trace: counters and instant events, NaN/Inf guarded");
+
     TraceWriter empty;
     CHECK(empty.finish() == "{\"traceEvents\":[]}");
     PASS("trace: empty writer still closes json");
