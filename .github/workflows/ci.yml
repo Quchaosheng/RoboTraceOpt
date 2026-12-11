@@ -30,6 +30,15 @@ jobs:
           set -e
           test "$rc" -eq 2 || { echo "证据不足应返回 2，实际 $rc"; exit 1; }
 
+      - name: CSV 采集路径（缺跳帧必须判 incomplete）
+        run: |
+          set +e
+          ./build/rtopt_cli --events tests/fixtures/sample_events.csv > /tmp/csv_report.txt
+          rc=$?
+          set -e
+          grep -q "complete: 1  incomplete: 1" /tmp/csv_report.txt
+          test "$rc" -eq 2
+
       - name: 轨迹 JSON 必须可解析
         run: |
           ./build/rtopt_cli --synthetic --trace /tmp/trace.json > /dev/null
