@@ -61,6 +61,24 @@ jobs:
           ./build/rtopt_cli --synthetic --trace /tmp/trace.json > /dev/null
           python3 -c "import json; d=json.load(open('/tmp/trace.json')); print('traceEvents', len(d['traceEvents']))"
 
+      - name: CMake + ctest（Linux 构建路径）
+        run: |
+          cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cmake --parallel
+          ctest --test-dir build-cmake --output-on-failure
+
+      - name: Linux 采集器编译（PMU + eBPF CO-RE；CI 不加载/不采集）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bpftool libbpf-dev libelf-dev zlib1g-dev
+          make -C tools
+          ./build/perf_collector --help
+          if [ -r /sys/kernel/btf/vmlinux ]; then
+            make -C bpf
+          else
+            echo "SKIP eBPF 编译：runner 无可读的 /sys/kernel/btf/vmlinux"
+          fi
+
       - name: 1kHz 抖动压测（Linux 上走 SCHED_FIFO 分支）
         run: ./build/chaos_bench --seconds 1
 
