@@ -20,7 +20,17 @@ Linux 采集侧另有 `bpf/`（eBPF CO-RE，需 libbpf/bpftool）与 `tools/perf
 | PMU 采集 | `perf_event_open` 读 cycles / instructions / LLC-miss → IPC | `tools/perf_collector.c` | **Linux 已编译**；实跑 `perf_event_open` → `EPERM`（`perf_event_paranoid=4`）；`make -C tools` |
 | 无 root 替代 | 用户态 7 跳探针：真实 `CLOCK_MONOTONIC` + 真实 socket 阻塞唤醒 | `tools/usertrace_probe.py` | 已跑 30k 帧；**不是内核采集**，不能作调度/PMU 归因 |
 
-## 架构
+## 架构图
+
+![RoboTraceOpt-v3 架构：三源采集 → 7 跳 DAG → 来源标记门禁 → Perfetto](docs/diagrams/04-robotraceopt.svg)
+
+![证据门禁决策树：来源标记 + 次序统计量](docs/diagrams/07-evidence-gate.svg)
+
+> 仓内图：`docs/diagrams/04-robotraceopt.svg`（架构）与 `docs/diagrams/07-evidence-gate.svg`（判定层展开）；PNG 预览同目录。
+> 图源在交付包 `oss/docs/diagrams/src/`，由 `oss/docs/diagrams/build.sh` 重绘并复制到本仓（不要手改副本）。
+> 图与本文口径一致：**28 项 / 8 组、5 个来源标记默认未测、缺来源/混杂 → InsufficientEvidence、真实内核采集被权限阻塞**。
+
+## 架构速查
 
 ```
  三源采集                                 骨架：7 跳因果 DAG（一帧一条路径）
@@ -59,6 +69,19 @@ make -C bpf check                                 # 打印本机 paranoid / unpr
 make -C tools && ./build/perf_collector --help    # PMU 采集器（需要 root/CAP_PERFMON）
 python3 tools/usertrace_probe.py --frames 200 --out build/usertrace_200.csv  # 无 root 用户态 7 跳探针（占位语义，见文档）
 ```
+
+**板端 / root 采集入口（交付包 `oss/board/`，仅本地包内有效）**：
+
+```bash
+# 本机 dry-run（x86 + ORT；含 RoboTraceOpt 构建/门禁/CSV/trace/usertrace；root 采集 4 项 SKIP）
+cd ../board && ./run_board.sh --dry-run
+# 板端（Orin 优先）跑完 00–04/06 后，root 下补真实采集（自动复用 board/out/latest），再重生成证据
+sudo ./board/05_root_trace.sh && ./board/06_collect_evidence.sh
+```
+
+> 板端完整步骤、前置权限与证据回填见交付包 `../board/BOARD-RUNBOOK.md`（本仓库单独推 GitHub 时无 `board/`，以本 README 的 Linux 验证文档与 root 前置为准）。
+> 板端 `05_root_trace.sh` 做三件事：PMU `perf_collector`（cycles/instructions/LLC→IPC）、eBPF `robo_loader`（ringbuf 真实内核事件）、ftrace/perf 短链（`sched:sched_switch`）；
+> 需要 root 或 `CAP_BPF`+`CAP_PERFMON` + 可读 BTF/tracefs；**本机 dry-run 与无 root 环境均未取得真实内核数据**。
 
 `build.sh` 用 `/usr/bin/clang++` 直编，`-std=c++20 -O2 -Wall -Wextra -Werror`，零告警；已在
 Ubuntu 24.04 + clang 18.1.3 复跑（历史记录是 Apple clang 21 / macOS arm64）。
@@ -144,7 +167,8 @@ CSV 只有时间戳：完整帧比例可以由 `complete / frames` 算出，但�
 | `tools/usertrace_probe.py` | **已验证（用户态替代，非内核采集）** | 30k 帧：总时延 mean 315.543 µs / P99.9 686.340 µs / max 1739.639 µs；真实时间戳 + 真实 socket 唤醒，7 跳语义为占位 |
 | `bpf/robo_causal.bpf.c`（真实加载） | 待 root / 真机 | 需 root 或 `CAP_BPF`+`CAP_PERFMON`，且 `unprivileged_bpf_disabled` 放宽；本次未加载成功 |
 | GPU 硬件时钟回归 | 待真机 | `fit_clock()` 只有合成数据单测（slope 1.0000005，残差 < 1 ns），无真实采样 |
-| Orin 端到端 | 未采集 | 本机无 Orin / 无 Jetson |
+| Orin 端到端 | 未采集 | 本机无 Orin / 无 Jetson；board 板端流程与 `05_root_trace.sh` 已就绪，待上板 |
+| 板端 `05_root_trace.sh`（root） | 未验证（本机 dry-run SKIP / 无 root） | 交付包 `board/BOARD-RUNBOOK.md` §7；需要真机 root + CAP_BPF/CAP_PERFMON + tracefs/BTF |
 
 ## 实测：chaos_bench（Linux x86_64，2026-12-14；另附历史 macOS 结果）
 
@@ -182,6 +206,13 @@ CSV 只有时间戳：完整帧比例可以由 `complete / frames` 算出，但�
 `nice -10`，再失败如实标 `none`，代码路径是 `#ifdef __linux__` 下的 `boost_priority()`。
 
 **本仓库没有 Orin / Jetson / GPU 上的任何实测数据，README 里也不会出现。**
+
+### 板端 / root 采集的证据边界
+
+- 本机（Ubuntu 24.04 x86_64，无 root、无 GPU）能证明的是：**编译通过、28 项断言、合成四分支、CSV 缺来源判定、Perfetto 导出、用户态探针、权限阻塞记录**。
+- 不能证明的是：真实 eBPF 加载/attach、真实 PMU IPC/LLC、ftrace 短链、GPU 硬件时钟对时、Orin 端到端；这些都**待板端 root 采集**。
+- 板端采集后按 `board/out/<run>/BOARD-EVIDENCE.md` §6/§7/§8 与本仓 `docs/LINUX-VERIFY-2026-12-14.md` 回填；**未实际采到的来源保持未测 → `InsufficientEvidence`**，
+  不得用占位 IPC/抢占/整帧延迟换一个“确定结论”。
 
 ## 目录
 

@@ -1,6 +1,12 @@
 # DESIGN
 
+> 图：[架构与采集/关联/判定/导出](diagrams/04-robotraceopt.svg)（`diagrams/04-robotraceopt.svg`）、
+> [证据门禁决策树与来源口径](diagrams/07-evidence-gate.svg)（`diagrams/07-evidence-gate.svg`）；PNG 预览同目录。
+> 图源在交付包 `oss/docs/diagrams/src/`，重绘见 `oss/docs/diagrams/README.md`；本文与图、README、`docs/LINUX-VERIFY-2026-12-14.md` 口径一致。
+
 ## 为什么按 7 跳切 DAG
+
+见 [04-robotraceopt.svg](diagrams/04-robotraceopt.svg)：三源采集 → 乱序事件 → 7 跳单帧路径 → 来源标记门禁 → Perfetto。
 
 一条控制帧的可观测边界刚好有 7 个，且每个边界都对应一种**独立的**延迟来源：
 
@@ -30,6 +36,9 @@
 同一套次序统计量也用在 `chaos_bench` 和 CLI 报告上，避免"报告用分位数、判定用均值"。
 
 ## 来源标记：缺值保持未知，不硬归因（§06 第 2 步）
+
+决策树与输入路径对照见 [07-evidence-gate.svg](diagrams/07-evidence-gate.svg)：先查样本量（≥29956），再查丢事件/对时，
+再查 5 个来源标记是否齐全，最后才按“尾抖动 ≤50µs / 抢占 / IPC 65%”归因；缺任一项或混杂 → `InsufficientEvidence`（退出码 2）。
 
 早期 `WindowStats` 只有数值字段：CSV 路径会把 `baseline_ipc/stressed_ipc` 置成 `1.00/1.00`、
 `preempt_switches=0`、`ringbuf_drops=0`、`max_clock_skew_ns=0`，并把整帧总延迟的 P99.99 填进
@@ -78,3 +87,14 @@ GPU 硬件时钟和 `CLOCK_MONOTONIC_RAW` 是两个晶振：斜率差 1e-6 在 1
   失败时只做 QoS/`nice` 尽力而为，并在输出里如实标注所用策略。
 
 `#ifdef __linux__` 不是装饰：本仓库在 macOS 上也能编译运行，只是走 QoS 分支。
+
+## 板端 / root 运行与证据边界
+
+- **采集侧**：本机无 root、无 GPU，eBPF 加载 `EPERM`（`unprivileged_bpf_disabled=2`）、`perf_event_open` `EPERM`（`perf_event_paranoid=4`）、
+  tracefs root-only、`SCHED_FIFO`/`nice` 被拒；因此本机只有**编译通过 + 用户态 30k 探针 + 判定/导出验证**，没有真实内核 7 跳短链与 PMU IPC。
+- **板端**：交付包 `oss/board/` 的 `run_board.sh` 00→06 会在 `04_bench` 里构建/运行本仓库的 `rtopt_cli`、`chaos_bench` 与用户态探针；
+  `sudo ./board/05_root_trace.sh`（自动复用 `board/out/latest`）在真机 root 下采 PMU/eBPF/ftrace，`06_collect_evidence.sh` 汇总进 `BOARD-EVIDENCE.md` §6/§7。
+  脚本不自动 `sudo`、不伪造失败；非 root 或 dry-run 如实记 SKIP。完整步骤/失败表/红线见 `board/BOARD-RUNBOOK.md`。
+- **口径**：只有真实采集到的数值才能把来源标记置 true；CSV/占位/整帧延迟只能得到 `InsufficientEvidence`。
+  `chaos_bench` 在无 root 时应读作 `policy=none`/`SCHED_OTHER` 降级路径，不是优先级 A/B。
+- **测试与数字**：28 项 / 8 组保持；合成四分支与退出码保持；真实采集/Orin 数字未出前不写进结论或简历。
