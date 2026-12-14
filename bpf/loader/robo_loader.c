@@ -4,6 +4,7 @@
 //
 // 编译：在 bpf/ 目录下 make（见同目录 Makefile）
 // 运行：sudo ./loader/robo_loader        # Ctrl-C 退出并打印统计
+#include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <errno.h>
 #include <signal.h>

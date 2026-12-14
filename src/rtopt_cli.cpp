@@ -25,6 +25,7 @@ struct Args {
     const char* events{nullptr};
     const char* trace{nullptr};
     const char* profile{"nominal"};
+    bool profile_given{false};
     bool synthetic{true};
     std::size_t frames{31000};       // 默认足够撑起 1-1e-4 分位的置信门禁
     std::size_t trace_frames{200};   // 轨迹只截前 200 帧，避免几十 MB 的 JSON
@@ -178,6 +179,7 @@ int main(int argc, char** argv) {
             args.trace_frames = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
         } else if (std::strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
             args.profile = argv[++i];
+            args.profile_given = true;
             if (std::strcmp(args.profile, "nominal") != 0 && std::strcmp(args.profile, "cache") != 0 &&
                 std::strcmp(args.profile, "preempt") != 0) {
                 usage();
@@ -190,6 +192,11 @@ int main(int argc, char** argv) {
     }
     if (args.events != nullptr) {
         args.synthetic = false;
+    }
+    if (!args.synthetic && args.profile_given) {
+        // MD §06 第 2 步：导入真实事件时禁用合成 profile。CSV 路径忽略 --profile。
+        std::fprintf(stderr, "rtopt_cli: --profile=%s 只作用于 --synthetic；--events 路径忽略（不注入 IPC/抢占）。\n",
+                     args.profile);
     }
     if (args.synthetic && args.frames == 0) {
         args.frames = 31000;
@@ -228,6 +235,8 @@ int main(int argc, char** argv) {
     const auto mean_us = [](std::uint64_t sum, std::size_t n) {
         return n == 0 ? 0.0 : static_cast<double>(sum) / static_cast<double>(n) / 1000.0;
     };
+    const double complete_ratio =
+        paths.empty() ? 0.0 : 100.0 * static_cast<double>(complete) / static_cast<double>(paths.size());
 
     std::printf("=== RoboTraceOpt report ===\n");
     std::printf("source    : %s", source);
@@ -238,8 +247,8 @@ int main(int argc, char** argv) {
         std::printf(" (%zu frames requested)", args.frames);
     }
     std::printf("\nevents    : %zu\n", events.size());
-    std::printf("frames    : %zu  complete: %zu  incomplete: %zu\n", paths.size(), complete,
-                paths.size() - complete);
+    std::printf("frames    : %zu  complete: %zu  incomplete: %zu  complete_ratio: %.3f%%\n", paths.size(),
+                complete, paths.size() - complete, complete_ratio);
     std::printf("\nhop              mean(us)   p99.9(us)\n");
     for (std::size_t h = 0; h < kHopCount; ++h) {
         std::printf("%-14s %10.3f  %10.3f\n", robotrace::hop_name(static_cast<Hop>(h)),
@@ -248,31 +257,58 @@ int main(int argc, char** argv) {
     }
     std::printf("# per-hop value = time to enter hop i; hop 0 is the origin, so it is 0 by definition\n");
 
-    // 门禁输入：窗口样本数取 complete 帧数，jitter 用帧总时延 P99.99 作代理。
+    // 判定输入按来源分开：
+    // - 合成 profile：显式声明所有输入已测（合成注入值），仅用于判定层四分支演示；
+    // - CSV：只计 samples / 完整帧比例，jitter、drops、对时、抢占、IPC 全部保持未测（unknown）。
+    //   整帧总延迟不是调度/窗口抖动，不能填进 p9999_jitter_ns 冒充。
     robotrace::WindowStats ws;
     ws.samples = complete;
-    ws.p9999_jitter_ns = total_hist.quantile(0.9999);
-    ws.baseline_ipc = 1.0;  // 未采 IPC 时置 1.0，避免误入缓存分支
-    ws.stressed_ipc = 1.0;
-    if (std::strcmp(args.profile, "cache") == 0) {
-        ws.baseline_ipc = 2.20;
-        ws.stressed_ipc = 0.85;  // 零抢占但 IPC 掉 61%：缓存/带宽污染
-    } else if (std::strcmp(args.profile, "preempt") == 0) {
-        ws.baseline_ipc = 2.20;
-        ws.stressed_ipc = 2.10;
-        ws.preempt_switches = 1200;
+    if (args.synthetic) {
+        ws.p9999_jitter_ns = total_hist.quantile(0.9999);  // 合成 profile 的注入尾延迟（窗口抖动代理）
+        ws.jitter_measured = true;
+        ws.drops_measured = true;
+        ws.clock_skew_measured = true;
+        ws.preempt_measured = true;
+        ws.ipc_measured = true;
+        ws.baseline_ipc = 1.0;
+        ws.stressed_ipc = 1.0;
+        if (std::strcmp(args.profile, "cache") == 0) {
+            ws.baseline_ipc = 2.20;
+            ws.stressed_ipc = 0.85;  // 零抢占但 IPC 掉 61%：缓存/带宽污染
+        } else if (std::strcmp(args.profile, "preempt") == 0) {
+            ws.baseline_ipc = 2.20;
+            ws.stressed_ipc = 2.10;  // 有抢占但 IPC 未显著下降
+            ws.preempt_switches = 1200;
+        }
     }
-    const Verdict verdict = robotrace::evaluate(ws);
+    const robotrace::GateDecision decision = robotrace::evaluate_with_reason(ws);
+    const Verdict verdict = decision.verdict;
 
-    std::printf("\ntotal latency  mean = %.3f us  p99.9 = %.3f us  max = %.3f us  (n=%zu)\n",
+    std::printf("\ntotal latency  mean = %.3f us  p99.9 = %.3f us  p99.99 = %.3f us  max = %.3f us  (n=%zu)\n",
                 mean_us(total_sum, complete),
                 static_cast<double>(total_hist.quantile(0.999)) / 1000.0,
+                static_cast<double>(total_hist.quantile(0.9999)) / 1000.0,
                 static_cast<double>(total_hist.max()) / 1000.0, total_hist.count());
-    std::printf("gate       samples=%llu drops=%llu skew=%.1fns p99.99_jitter=%lluns preempt=%llu ipc=%.2f/%.2f\n",
-                u64(ws.samples), u64(ws.ringbuf_drops), ws.max_clock_skew_ns, u64(ws.p9999_jitter_ns),
-                u64(ws.preempt_switches), ws.baseline_ipc, ws.stressed_ipc);
+    if (args.synthetic) {
+        std::printf("gate       samples=%llu drops=%llu skew=%.1fns p99.99_jitter=%lluns preempt=%llu ipc=%.2f/%.2f"
+                    "  [synthetic-injected, marked measured for gate demo]\n",
+                    u64(ws.samples), u64(ws.ringbuf_drops), ws.max_clock_skew_ns, u64(ws.p9999_jitter_ns),
+                    u64(ws.preempt_switches), ws.baseline_ipc, ws.stressed_ipc);
+    } else {
+        std::printf("gate       samples=%llu; jitter=unknown (frame latency is not scheduling jitter); drops=unknown; "
+                    "skew=unknown; preempt=unknown; ipc=unknown\n",
+                    u64(ws.samples));
+    }
     std::printf("verdict    %s\n", robotrace::verdict_name(verdict));
-    if (verdict == Verdict::InsufficientEvidence) {
+    std::printf("reason     %s\n", decision.reason);
+    if (!args.synthetic) {
+        // 缺值保持未知：CSV 只携带时间戳，不能把整帧总延迟当作调度抖动，也不做因果归因。
+        std::printf("note       : CSV 只携带时间戳：完整帧比例 %.3f%%；丢事件数、对时误差、抢占计数、IPC 均未采集"
+                    "（unknown）。\n"
+                    "             整帧总延迟不能冒充调度抖动，因此不做抢占/缓存归因。\n",
+                    complete_ratio);
+    }
+    if (verdict == Verdict::InsufficientEvidence && ws.samples < robotrace::kMinSamplesForP9999) {
         std::printf("           need >= %llu windows for 1-1e-4 quantile at 95%% confidence\n",
                     u64(robotrace::kMinSamplesForP9999));
     }

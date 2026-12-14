@@ -153,6 +153,11 @@ int main(int argc, char** argv) {
     }
 #if !defined(__linux__)
     std::printf("\nnote: non-Linux host, no SCHED_FIFO; guarded raises pthread QoS best-effort only.\n");
+#else
+    if (std::strcmp(guarded.policy, "none") == 0) {
+        std::printf("\nnote: guarded 组未能提升优先级（SCHED_FIFO 需 root/CAP_SYS_NICE，nice -10 需 RLIMIT_NICE）；\n"
+                    "      两组均在 SCHED_OTHER 下运行，本次只是降级路径的抖动观测，不是优先级 A/B。\n");
+    }
 #endif
     return 0;
 }

@@ -36,16 +36,35 @@ static double now_s(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
+static void usage(FILE* out) {
+    fprintf(out,
+            "usage: perf_collector [--pid TID] [--ms N]\n"
+            "  用 perf_event_open 读 cycles / instructions / LLC-misses，输出 IPC。\n"
+            "  --pid TID  目标线程（默认 0 = 当前进程主线程）\n"
+            "  --ms N     采样窗口毫秒数（默认 2000）\n"
+            "  --help     打印本帮助\n"
+            "  需要 root / CAP_PERFMON，且 kernel.perf_event_paranoid 允许硬件事件；\n"
+            "  权限不足时不会输出任何伪造数字，而是以退出码 1 报 EPERM。\n");
+}
+
 int main(int argc, char** argv) {
     pid_t pid = 0;  // 0 = 当前进程
     int ms = 2000;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--pid") == 0 && i + 1 < argc) pid = (pid_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--ms") == 0 && i + 1 < argc) ms = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            usage(stdout);
+            return 0;
+        }
         else {
-            fprintf(stderr, "usage: perf_collector [--pid TID] [--ms N]\n");
+            usage(stderr);
             return 2;
         }
+    }
+    if (ms <= 0) {
+        fprintf(stderr, "perf_collector: --ms 必须为正整数\n");
+        return 2;
     }
 
     struct perf_event_attr cycles = {0};
@@ -68,11 +87,13 @@ int main(int argc, char** argv) {
     const int fd_insns = perf_open(&insns, pid);
     const int fd_llc = perf_open(&llc, pid);
     if (fd_cycles < 0 || fd_insns < 0 || fd_llc < 0) {
+        const int err = errno;
         fprintf(stderr,
-                "perf_event_open 失败：%s\n"
+                "perf_event_open 失败：%s (errno=%d, pid=%d)\n"
                 "常见原因：需要 root 或 CAP_PERFMON；容器里被 seccomp 拦掉；\n"
-                "paranoid 级别过高（sudo sysctl kernel.perf_event_paranoid=1）。\n",
-                strerror(errno));
+                "paranoid 级别过高（sudo sysctl kernel.perf_event_paranoid=1）。\n"
+                "当前 perf_event_paranoid 见 /proc/sys/kernel/perf_event_paranoid。\n",
+                strerror(err), err, (int)pid);
         return 1;
     }
 

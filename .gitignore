@@ -1,6 +1,8 @@
 build/
+build-*/
 *.o
 trace.json
+third_party/
 bpf/vmlinux.h
 bpf/*.bpf.o
 bpf/*.skel.h

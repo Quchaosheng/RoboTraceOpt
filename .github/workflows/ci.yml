@@ -16,14 +16,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang
 
-      - name: 编译 + 跑 22 项断言
+      - name: 编译 + 跑 28 项断言
         run: CXX=clang++ ./build.sh
 
       - name: 门禁四分支冒烟（证据不足分支退出码必须是 2）
         run: |
-          ./build/rtopt_cli --synthetic --profile nominal | tail -2
-          ./build/rtopt_cli --synthetic --profile cache | tail -2
-          ./build/rtopt_cli --synthetic --profile preempt | tail -2
+          set -o pipefail
+          ./build/rtopt_cli --synthetic --profile nominal | grep -q "verdict    RefutedNominal"
+          ./build/rtopt_cli --synthetic --profile cache | grep -q "verdict    ConfirmedCacheContention"
+          ./build/rtopt_cli --synthetic --profile preempt | grep -q "verdict    ConfirmedSchedulerPreemption"
           set +e
           ./build/rtopt_cli --synthetic --frames 200 > /dev/null
           rc=$?
@@ -37,7 +38,23 @@ jobs:
           rc=$?
           set -e
           grep -q "complete: 1  incomplete: 1" /tmp/csv_report.txt
+          grep -q "complete_ratio: 50.000%" /tmp/csv_report.txt
+          grep -q "verdict    InsufficientEvidence" /tmp/csv_report.txt
           test "$rc" -eq 2
+
+      - name: 30k 用户态 CSV 缺来源不得归因（必须 InsufficientEvidence / 退出码 2）
+        run: |
+          python3 tools/usertrace_probe.py --frames 30000 --period-us 0 --out /tmp/usertrace_30k.csv
+          set +e
+          ./build/rtopt_cli --events /tmp/usertrace_30k.csv > /tmp/usertrace_report.txt
+          rc=$?
+          set -e
+          grep -q "complete_ratio: 100.000%" /tmp/usertrace_report.txt
+          grep -q "jitter=unknown" /tmp/usertrace_report.txt
+          grep -q "preempt=unknown" /tmp/usertrace_report.txt
+          grep -q "verdict    InsufficientEvidence" /tmp/usertrace_report.txt
+          grep -q "reason     jitter not measured" /tmp/usertrace_report.txt
+          test "$rc" -eq 2 || { echo "30k CSV 应返回 InsufficientEvidence(2)，实际 $rc"; exit 1; }
 
       - name: 轨迹 JSON 必须可解析
         run: |

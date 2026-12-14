@@ -32,13 +32,30 @@ int g_pass = 0;
 
 using namespace robotrace;
 
+// 完整来源：所有数值都显式声明为「测得的」。默认构造的 WindowStats 全部未测。
+WindowStats fully_measured() {
+    WindowStats w;
+    w.jitter_measured = true;
+    w.drops_measured = true;
+    w.clock_skew_measured = true;
+    w.preempt_measured = true;
+    w.ipc_measured = true;
+    return w;
+}
+
+// 一个「已测抢占、IPC 未下降」的完整来源样本，作为其它分支的基线。
+WindowStats preempt_measured_case() {
+    WindowStats w = fully_measured();
+    w.samples = kMinSamplesForP9999;
+    w.p9999_jitter_ns = 100000;
+    w.preempt_switches = 2;
+    w.baseline_ipc = 4.0;
+    w.stressed_ipc = 4.0;
+    return w;
+}
+
 void test_gate() {
-    WindowStats ok;
-    ok.samples = kMinSamplesForP9999;
-    ok.p9999_jitter_ns = 100000;
-    ok.preempt_switches = 2;
-    ok.baseline_ipc = 4.0;
-    ok.stressed_ipc = 2.0;
+    WindowStats ok = preempt_measured_case();
     CHECK(evaluate(ok) == Verdict::ConfirmedSchedulerPreemption);
     PASS("gate: confirmed scheduler preemption");
 
@@ -75,6 +92,82 @@ void test_gate() {
     CHECK(kMinSamplesForP9999 == 29956);
     CHECK(std::string(verdict_name(Verdict::RefutedNominal)) == "RefutedNominal");
     PASS("gate: constant and names");
+}
+
+void test_provenance() {
+    // 数值看起来像「已确认抢占」，但来源标记全默认 false：必须保持未知。
+    WindowStats unmarked;
+    unmarked.samples = kMinSamplesForP9999;
+    unmarked.p9999_jitter_ns = 100000;
+    unmarked.preempt_switches = 2;
+    unmarked.baseline_ipc = 4.0;
+    unmarked.stressed_ipc = 4.0;
+    CHECK(evaluate(unmarked) == Verdict::InsufficientEvidence);
+    const GateDecision unmarked_d = evaluate_with_reason(unmarked);
+    CHECK(unmarked_d.verdict == Verdict::InsufficientEvidence);
+    CHECK(std::string(unmarked_d.reason).find("not measured") != std::string::npos);
+    PASS("provenance: unmarked numeric fields stay unknown");
+
+    // 五个来源任意缺一个都不得下结论，原因要与缺失项对应。
+    const WindowStats full = preempt_measured_case();
+    WindowStats no_jitter = full;
+    no_jitter.jitter_measured = false;
+    WindowStats no_drops = full;
+    no_drops.drops_measured = false;
+    WindowStats no_skew = full;
+    no_skew.clock_skew_measured = false;
+    WindowStats no_preempt = full;
+    no_preempt.preempt_measured = false;
+    WindowStats no_ipc = full;
+    no_ipc.ipc_measured = false;
+    const WindowStats missing_cases[] = {no_jitter, no_drops, no_skew, no_preempt, no_ipc};
+    for (const WindowStats& w : missing_cases) {
+        CHECK(evaluate(w) == Verdict::InsufficientEvidence);
+        CHECK(std::string(evaluate_with_reason(w).reason).find("not measured") != std::string::npos);
+    }
+    PASS("provenance: each missing source forces InsufficientEvidence");
+
+    // 整帧总延迟不是调度抖动：jitter 未测时，其它来源齐全也不能下结论。
+    WindowStats frame_latency_only = full;
+    frame_latency_only.jitter_measured = false;
+    const GateDecision fl = evaluate_with_reason(frame_latency_only);
+    CHECK(fl.verdict == Verdict::InsufficientEvidence);
+    CHECK(std::string(fl.reason).find("jitter not measured") != std::string::npos);
+    PASS("provenance: total frame latency cannot stand in for scheduling jitter");
+
+    // 旧逻辑会误判：零抢占 + IPC 正常 + 尾延迟超阈值 → 没有可归因原因，必须 InsufficientEvidence。
+    WindowStats unattributed = full;
+    unattributed.preempt_switches = 0;
+    unattributed.baseline_ipc = 4.0;
+    unattributed.stressed_ipc = 4.0;
+    const GateDecision un = evaluate_with_reason(unattributed);
+    CHECK(un.verdict == Verdict::InsufficientEvidence);
+    CHECK(std::string(un.reason).find("neither preemption nor IPC drop") != std::string::npos);
+    PASS("provenance: zero preemption + stable IPC is not attributed to preemption");
+
+    // 有抢占且 IPC 也显著下降（混杂）→ 不能硬归因到某一个原因。
+    WindowStats mixed = full;
+    mixed.preempt_switches = 2;
+    mixed.baseline_ipc = 4.0;
+    mixed.stressed_ipc = 2.0;  // 掉到 50%
+    const GateDecision mx = evaluate_with_reason(mixed);
+    CHECK(mx.verdict == Verdict::InsufficientEvidence);
+    CHECK(std::string(mx.reason).find("mixed") != std::string::npos);
+    PASS("provenance: mixed preemption + IPC drop is insufficient");
+
+    // 每个结论都要有可打印的原因（供 CLI 报告与排障）。
+    WindowStats cache = full;
+    cache.preempt_switches = 0;
+    cache.stressed_ipc = 2.0;
+    WindowStats quiet = full;
+    quiet.p9999_jitter_ns = 50000;
+    WindowStats few = full;
+    few.samples = 1;
+    CHECK(std::string(evaluate_with_reason(full).reason).find("preemption > 0") != std::string::npos);
+    CHECK(std::string(evaluate_with_reason(cache).reason).find("zero preemption") != std::string::npos);
+    CHECK(std::string(evaluate_with_reason(quiet).reason).find("<= 50us") != std::string::npos);
+    CHECK(std::string(evaluate_with_reason(few).reason).find("too few samples") != std::string::npos);
+    PASS("provenance: every verdict carries an explicit reason");
 }
 
 void test_histogram() {
@@ -163,8 +256,12 @@ void test_gate_derivation() {
     WindowStats small;
     small.samples = 1000;
     small.p9999_jitter_ns = 1000;
-    CHECK(evaluate(small) == Verdict::InsufficientEvidence);
-    CHECK(evaluate(small, 1000) == Verdict::RefutedNominal);  // 自定义阈值下样本够
+    CHECK(evaluate(small) == Verdict::InsufficientEvidence);  // 来源未标 + 样本不足
+    small = fully_measured();
+    small.samples = 1000;
+    small.p9999_jitter_ns = 1000;
+    CHECK(evaluate(small) == Verdict::InsufficientEvidence);  // 默认阈值下样本不够
+    CHECK(evaluate(small, 1000) == Verdict::RefutedNominal);  // 完整来源 + 自定义阈值 → 尾延迟在 nominal 内
     PASS("gate: sample threshold derived from tail probability and confidence");
 }
 
@@ -279,6 +376,7 @@ void test_trace() {
 
 int main() {
     test_gate();
+    test_provenance();
     test_gate_derivation();
     test_histogram();
     test_clock_robust();

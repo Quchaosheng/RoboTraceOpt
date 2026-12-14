@@ -29,6 +29,34 @@
 
 同一套次序统计量也用在 `chaos_bench` 和 CLI 报告上，避免"报告用分位数、判定用均值"。
 
+## 来源标记：缺值保持未知，不硬归因（§06 第 2 步）
+
+早期 `WindowStats` 只有数值字段：CSV 路径会把 `baseline_ipc/stressed_ipc` 置成 `1.00/1.00`、
+`preempt_switches=0`、`ringbuf_drops=0`、`max_clock_skew_ns=0`，并把整帧总延迟的 P99.99 填进
+`p9999_jitter_ns`。这些占位值与实测值在类型上无法区分，于是样本够多、尾延迟超过 50 µs 时，
+`evaluate()` 会直接落到 `ConfirmedSchedulerPreemption`——这违反「隔离演示与实测、缺值保留未知、
+不可用整帧总延迟冒充调度抖动」的约定，也是 2026-12-14 Linux 验证里发现的 4.4 问题。
+
+修复方式是把**来源**和**数值**分开：
+
+- `WindowStats` 增加五个来源标记：`jitter_measured`、`drops_measured`、`clock_skew_measured`、
+  `preempt_measured`、`ipc_measured`，**默认全为 false（未测）**；调用方必须显式声明哪些是测得的。
+- `evaluate()` 在来源不齐时一律返回 `InsufficientEvidence`；只有完整来源才允许进入
+  `RefutedNominal` / `ConfirmedSchedulerPreemption` / `ConfirmedCacheContention`。
+- 判定条件：尾抖动 ≤ 50 µs → `RefutedNominal`；抢占 > 0 且 IPC 未显著下降（≥ 基线 65%）→
+  `ConfirmedSchedulerPreemption`；零抢占且 IPC < 基线 65% → `ConfirmedCacheContention`；
+  **抢占 > 0 且 IPC 也 < 基线 65%（混杂）**，或尾超阈值但两者都不支持 → `InsufficientEvidence`。
+- 新增 `evaluate_with_reason()` 返回 `GateDecision{verdict, reason}`；CLI 把 `reason` 打进报告，
+  让「为什么不知道」可审计（`too few samples` / `... not measured` / `mixed: ...` / `neither ...`）。
+- `--synthetic` 四个 profile 由 `--profile` 注入尾延迟/IPC/抢占：显式把这些输入标为已测（**仅判定层演示**），
+  因此四分支与退出码不变。`--events` 的真实 CSV 只计 samples 与完整帧比例；jitter、drops、对时、抢占、IPC
+  全部保持未测，报告标 `unknown`，不再把整帧总延迟填进 `p9999_jitter_ns`。`--events` 还忽略 `--profile`
+  并提示，避免合成 profile 混进真实数据。
+
+边界：真实采集接入后，`jitter_measured` 必须来自真正的窗口/调度抖动测量（例如唤醒到运行的偏差），
+`drops_measured` / `clock_skew_measured` 必须来自采集侧统计；用户态 CSV 没有这些信息，只能得到
+`InsufficientEvidence`（30k 用户态探针即如此，退出码 2），不能靠占位值换一个「确定结论」。
+
 ## 时钟回归为什么要残差上界
 
 GPU 硬件时钟和 `CLOCK_MONOTONIC_RAW` 是两个晶振：斜率差 1e-6 在 10 秒窗口上就是
