@@ -56,14 +56,34 @@ WindowStats preempt_measured_case() {
 
 void test_gate() {
     WindowStats ok = preempt_measured_case();
-    CHECK(evaluate(ok) == Verdict::ConfirmedSchedulerPreemption);
-    PASS("gate: confirmed scheduler preemption");
+    CHECK(evaluate(ok) == Verdict::SuspectedSchedulerPreemption);  // 只有信号，没有干预/重复实验
+    PASS("gate: scheduler preemption stays suspected without causal verification");
 
     WindowStats cache = ok;
     cache.preempt_switches = 0;
     cache.stressed_ipc = 4.0 * 0.5;
-    CHECK(evaluate(cache) == Verdict::ConfirmedCacheContention);
-    PASS("gate: confirmed cache contention");
+    CHECK(evaluate(cache) == Verdict::SuspectedCacheContention);
+    PASS("gate: cache contention stays suspected without causal verification");
+
+    // 只有受控干预 + 独立重复实验同时成立，才允许升级为 Confirmed。
+    WindowStats confirmed_preempt = ok;
+    confirmed_preempt.intervention_tested = true;
+    confirmed_preempt.reproduced = true;
+    CHECK(evaluate(confirmed_preempt) == Verdict::ConfirmedSchedulerPreemption);
+    WindowStats confirmed_cache = cache;
+    confirmed_cache.intervention_tested = true;
+    confirmed_cache.reproduced = true;
+    CHECK(evaluate(confirmed_cache) == Verdict::ConfirmedCacheContention);
+    WindowStats only_intervention = cache;
+    only_intervention.intervention_tested = true;
+    WindowStats only_replication = cache;
+    only_replication.reproduced = true;
+    CHECK(evaluate(only_intervention) == Verdict::SuspectedCacheContention);
+    CHECK(evaluate(only_replication) == Verdict::SuspectedCacheContention);
+    CHECK(std::string(verdict_level(Verdict::ObservedTailLatency)) == "Observed");
+    CHECK(std::string(verdict_level(Verdict::SuspectedCacheContention)) == "Suspected");
+    CHECK(std::string(verdict_level(Verdict::ConfirmedCacheContention)) == "Confirmed");
+    PASS("gate: Confirmed requires both controlled intervention and replication");
 
     WindowStats quiet = ok;
     quiet.p9999_jitter_ns = 50000;
@@ -75,7 +95,7 @@ void test_gate() {
     CHECK(evaluate(few) == Verdict::InsufficientEvidence);
     WindowStats enough = ok;
     enough.samples = kMinSamplesForP9999;  // 29956
-    CHECK(evaluate(enough) == Verdict::ConfirmedSchedulerPreemption);
+    CHECK(evaluate(enough) == Verdict::SuspectedSchedulerPreemption);
     PASS("gate: kMinSamplesForP9999 boundary 29955/29956");
 
     WindowStats dropped = ok;
@@ -135,25 +155,26 @@ void test_provenance() {
     CHECK(std::string(fl.reason).find("jitter not measured") != std::string::npos);
     PASS("provenance: total frame latency cannot stand in for scheduling jitter");
 
-    // 旧逻辑会误判：零抢占 + IPC 正常 + 尾延迟超阈值 → 没有可归因原因，必须 InsufficientEvidence。
+    // 旧逻辑会误判：零抢占 + IPC 正常 + 尾延迟超阈值 → 只能算观察到尾延迟，不能指向某个原因。
     WindowStats unattributed = full;
     unattributed.preempt_switches = 0;
     unattributed.baseline_ipc = 4.0;
     unattributed.stressed_ipc = 4.0;
     const GateDecision un = evaluate_with_reason(unattributed);
-    CHECK(un.verdict == Verdict::InsufficientEvidence);
+    CHECK(un.verdict == Verdict::ObservedTailLatency);
+    CHECK(std::string(verdict_level(un.verdict)) == "Observed");
     CHECK(std::string(un.reason).find("neither preemption nor IPC drop") != std::string::npos);
     PASS("provenance: zero preemption + stable IPC is not attributed to preemption");
 
-    // 有抢占且 IPC 也显著下降（混杂）→ 不能硬归因到某一个原因。
+    // 有抢占且 IPC 也显著下降（混杂）→ 只到 Observed，不能选一个候选原因。
     WindowStats mixed = full;
     mixed.preempt_switches = 2;
     mixed.baseline_ipc = 4.0;
     mixed.stressed_ipc = 2.0;  // 掉到 50%
     const GateDecision mx = evaluate_with_reason(mixed);
-    CHECK(mx.verdict == Verdict::InsufficientEvidence);
+    CHECK(mx.verdict == Verdict::ObservedTailLatency);
     CHECK(std::string(mx.reason).find("mixed") != std::string::npos);
-    PASS("provenance: mixed preemption + IPC drop is insufficient");
+    PASS("provenance: mixed preemption + IPC drop stays an observed tail only");
 
     // 每个结论都要有可打印的原因（供 CLI 报告与排障）。
     WindowStats cache = full;

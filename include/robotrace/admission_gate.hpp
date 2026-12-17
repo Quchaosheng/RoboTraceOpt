@@ -6,6 +6,9 @@ namespace robotrace {
 enum class Verdict : std::uint8_t {
     ConfirmedCacheContention,
     ConfirmedSchedulerPreemption,
+    SuspectedCacheContention,
+    SuspectedSchedulerPreemption,
+    ObservedTailLatency,
     RefutedNominal,
     InsufficientEvidence
 };
@@ -16,12 +19,38 @@ inline const char* verdict_name(Verdict v) {
             return "ConfirmedCacheContention";
         case Verdict::ConfirmedSchedulerPreemption:
             return "ConfirmedSchedulerPreemption";
+        case Verdict::SuspectedCacheContention:
+            return "SuspectedCacheContention";
+        case Verdict::SuspectedSchedulerPreemption:
+            return "SuspectedSchedulerPreemption";
+        case Verdict::ObservedTailLatency:
+            return "ObservedTailLatency";
         case Verdict::RefutedNominal:
             return "RefutedNominal";
         case Verdict::InsufficientEvidence:
             return "InsufficientEvidence";
     }
     return "Unknown";
+}
+
+// 三层证据等级：观察到现象（Observed）→ 有证据支持候选原因（Suspected）→
+// 受控干预 + 重复实验验证后的因果确认（Confirmed）。RefutedNominal / InsufficientEvidence
+// 不属于因果等级，返回 "None"。
+inline const char* verdict_level(Verdict v) {
+    switch (v) {
+        case Verdict::ObservedTailLatency:
+            return "Observed";
+        case Verdict::SuspectedCacheContention:
+        case Verdict::SuspectedSchedulerPreemption:
+            return "Suspected";
+        case Verdict::ConfirmedCacheContention:
+        case Verdict::ConfirmedSchedulerPreemption:
+            return "Confirmed";
+        case Verdict::RefutedNominal:
+        case Verdict::InsufficientEvidence:
+            return "None";
+    }
+    return "None";
 }
 
 // 判定输入与来源标记。
@@ -44,6 +73,11 @@ struct WindowStats {
     bool clock_skew_measured{false};  // max_clock_skew_ns 已采集
     bool preempt_measured{false};     // preempt_switches 已采集
     bool ipc_measured{false};         // baseline_ipc / stressed_ipc 已采集
+
+    // 因果确认所需的实验证据，默认未做。即使 IPC/抢占信号支持某个候选原因，
+    // 只要没有受控干预或独立重复，最多只能到 Suspected*，不能升级为 Confirmed*。
+    bool intervention_tested{false};  // 受控干预：只改变候选因素后，尾延迟随之消失/恢复
+    bool reproduced{false};           // 独立重复实验：同一干预效果在多次运行中可复现
 };
 
 // 判定结果 + 可打印的原因。evaluate() 只返回 Verdict；需要向报告解释「为什么不知道」
@@ -72,7 +106,7 @@ constexpr std::uint64_t min_samples_for(double tail, double confidence) {
 inline constexpr std::uint64_t kMinSamplesForP9999 = min_samples_for(1e-4, 0.95);
 static_assert(kMinSamplesForP9999 == 29956, "分位数样本量推导与文档不一致");
 
-// IPC 掉到基线 65% 以下才视为「显著下降」；零抢占 + 显著下降 → 缓存/带宽污染候选。
+// IPC 掉到基线 65% 以下才视为「显著下降」；零抢占 + 显著下降 → 缓存/带宽污染候选原因。
 inline constexpr double kIpcDropRatio = 0.65;
 
 // 判定规则（对应规划文档 §06 第 2 步「隔离演示与实测、缺值保留未知、不硬归因」）：
@@ -80,11 +114,16 @@ inline constexpr double kIpcDropRatio = 0.65;
 //   1. 样本不足 / 已测丢包>0 / 已测对时误差>10us → InsufficientEvidence；
 //   2. 来源不完整（jitter / drops / skew / preempt / ipc 任一项未测）→ InsufficientEvidence；
 //   3. 已测尾抖动 <= 50us → RefutedNominal（尾延迟在 nominal 阈值内）；
-//   4. 已测抢占>0 且 IPC 未显著下降 → ConfirmedSchedulerPreemption；
-//   5. 已测零抢占且 IPC 显著下降（< 基线 65%）→ ConfirmedCacheContention；
-//   6. 抢占>0 且 IPC 同时显著下降（混杂），或尾延迟超阈值但两者都不支持归因 → InsufficientEvidence。
+//   4. 已测抢占>0 且 IPC 未显著下降 → SuspectedSchedulerPreemption；若同时有受控干预 +
+//      重复实验（intervention_tested && reproduced）→ ConfirmedSchedulerPreemption；
+//   5. 已测零抢占且 IPC 显著下降（< 基线 65%）→ SuspectedCacheContention；同样验证后 →
+//      ConfirmedCacheContention；
+//   6. 抢占>0 且 IPC 同时显著下降（混杂），或尾延迟超阈值但两者都不支持候选原因 →
+//      ObservedTailLatency（只观察到现象，原因未定）。
 //
 // 任何一条结论都要求完整来源；只有整帧总延迟、没有真正的抖动/抢占/IPC 时不做归因。
+// IPC 下降本身不证明缓存争用，抢占存在也不证明它就是该次尾延迟的主因：所以默认只到
+// Suspected，升级到 Confirmed 必须由调用方声明受控干预与重复实验结果。
 inline GateDecision evaluate_with_reason(const WindowStats& w, std::uint64_t min_samples = kMinSamplesForP9999) {
     if (w.samples < min_samples) {
         return {Verdict::InsufficientEvidence, "too few samples for target quantile"};
@@ -116,19 +155,29 @@ inline GateDecision evaluate_with_reason(const WindowStats& w, std::uint64_t min
     }
 
     const bool ipc_dropped = w.baseline_ipc > 0.0 && w.stressed_ipc < w.baseline_ipc * kIpcDropRatio;
+    const bool causal_verified = w.intervention_tested && w.reproduced;
     if (w.preempt_switches > 0) {
         if (ipc_dropped) {
-            return {Verdict::InsufficientEvidence,
-                    "mixed: preemption > 0 and IPC dropped below 65% of baseline"};
+            return {Verdict::ObservedTailLatency,
+                    "mixed: preemption > 0 and IPC dropped below 65% of baseline; observed tail, cause unresolved"};
         }
-        return {Verdict::ConfirmedSchedulerPreemption, "preemption > 0 with IPC not dropped"};
+        if (causal_verified) {
+            return {Verdict::ConfirmedSchedulerPreemption,
+                    "preemption > 0 with IPC not dropped; supported by controlled intervention and replication"};
+        }
+        return {Verdict::SuspectedSchedulerPreemption,
+                "preemption > 0 with IPC not dropped; candidate cause, not confirmed (controlled intervention and replication required)"};
     }
     if (ipc_dropped) {
-        return {Verdict::ConfirmedCacheContention,
-                "zero preemption with IPC dropped below 65% of baseline"};
+        if (causal_verified) {
+            return {Verdict::ConfirmedCacheContention,
+                    "zero preemption with IPC dropped below 65% of baseline; supported by controlled intervention and replication"};
+        }
+        return {Verdict::SuspectedCacheContention,
+                "zero preemption with IPC dropped below 65% of baseline; candidate cause, not confirmed (controlled intervention and replication required)"};
     }
-    return {Verdict::InsufficientEvidence,
-            "tail > 50us but neither preemption nor IPC drop supports a cause"};
+    return {Verdict::ObservedTailLatency,
+            "tail > 50us observed but neither preemption nor IPC drop supports a candidate cause"};
 }
 
 inline Verdict evaluate(const WindowStats& w, std::uint64_t min_samples = kMinSamplesForP9999) {

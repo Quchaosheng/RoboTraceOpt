@@ -16,15 +16,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang
 
-      - name: 编译 + 跑 28 项断言
+      - name: 编译 + 跑 29 项断言
         run: CXX=clang++ ./build.sh
 
       - name: 门禁四分支冒烟（证据不足分支退出码必须是 2）
         run: |
           set -o pipefail
           ./build/rtopt_cli --synthetic --profile nominal | grep -q "verdict    RefutedNominal"
-          ./build/rtopt_cli --synthetic --profile cache | grep -q "verdict    ConfirmedCacheContention"
-          ./build/rtopt_cli --synthetic --profile preempt | grep -q "verdict    ConfirmedSchedulerPreemption"
+          ./build/rtopt_cli --synthetic --profile cache | grep -q "verdict    SuspectedCacheContention"
+          ./build/rtopt_cli --synthetic --profile preempt | grep -q "verdict    SuspectedSchedulerPreemption"
           set +e
           ./build/rtopt_cli --synthetic --frames 200 > /dev/null
           rc=$?

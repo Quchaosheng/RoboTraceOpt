@@ -291,7 +291,7 @@ int main(int argc, char** argv) {
                 static_cast<double>(total_hist.max()) / 1000.0, total_hist.count());
     if (args.synthetic) {
         std::printf("gate       samples=%llu drops=%llu skew=%.1fns p99.99_jitter=%lluns preempt=%llu ipc=%.2f/%.2f"
-                    "  [synthetic-injected, marked measured for gate demo]\n",
+                    "  [synthetic-injected, marked measured for gate demo; no intervention/replication]\n",
                     u64(ws.samples), u64(ws.ringbuf_drops), ws.max_clock_skew_ns, u64(ws.p9999_jitter_ns),
                     u64(ws.preempt_switches), ws.baseline_ipc, ws.stressed_ipc);
     } else {
@@ -300,6 +300,7 @@ int main(int argc, char** argv) {
                     u64(ws.samples));
     }
     std::printf("verdict    %s\n", robotrace::verdict_name(verdict));
+    std::printf("level      %s\n", robotrace::verdict_level(verdict));
     std::printf("reason     %s\n", decision.reason);
     if (!args.synthetic) {
         // 缺值保持未知：CSV 只携带时间戳，不能把整帧总延迟当作调度抖动，也不做因果归因。
