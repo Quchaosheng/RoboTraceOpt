@@ -54,9 +54,11 @@
   `RefutedNominal` / `ObservedTailLatency` / `Suspected*` / `Confirmed*`。
 - 判定条件（2026-12-17 起三层证据等级）：尾抖动 ≤ 50 µs → `RefutedNominal`；抢占 > 0 且 IPC 未显著下降（≥ 基线 65%）→
   `SuspectedSchedulerPreemption`；零抢占且 IPC < 基线 65% → `SuspectedCacheContention`；
-  **抢占 > 0 且 IPC 也 < 基线 65%（混杂）**，或尾超阈值但两者都不支持候选 → `ObservedTailLatency`（现象已观察、原因未定）。
+  测得回调排队等待 > 50 µs（`callback_wait_measured`）且抢占/IPC 正常 → `SuspectedApplicationQueueing`；
+  **抢占 > 0 且 IPC 也 < 基线 65%（混杂）**、回调排队与其他候选并存（多因素），或尾超阈值但无任何候选 →
+  `ObservedTailLatency`（现象已观察、原因未定，拒绝单因归因）。
 - 只有 `WindowStats.intervention_tested`（受控干预）与 `reproduced`（独立重复实验）同时为 true，
-  候选原因才升级为 `ConfirmedSchedulerPreemption` / `ConfirmedCacheContention`；两个标记默认 false。
+  候选原因才升级为 `Confirmed*`（scheduler / cache / application queueing 均可确认）；两个标记默认 false。
   IPC 下降不单独证明缓存争用，抢占存在也不证明它是该次尾延迟主因，因此仅凭这些信号永远只到 `Suspected*`。
 - 新增 `evaluate_with_reason()` 返回 `GateDecision{verdict, reason}`；CLI 把 `reason` 打进报告，
   让「为什么不知道」可审计（`too few samples` / `... not measured` / `mixed: ...` / `neither ...`）。
@@ -100,4 +102,4 @@ GPU 硬件时钟和 `CLOCK_MONOTONIC_RAW` 是两个晶振：斜率差 1e-6 在 1
   脚本不自动 `sudo`、不伪造失败；非 root 或 dry-run 如实记 SKIP。完整步骤/失败表/红线见 `board/BOARD-RUNBOOK.md`。
 - **口径**：只有真实采集到的数值才能把来源标记置 true；CSV/占位/整帧延迟只能得到 `InsufficientEvidence`。
   `chaos_bench` 在无 root 时应读作 `policy=none`/`SCHED_OTHER` 降级路径，不是优先级 A/B。
-- **测试与数字**：29 项 / 8 组（2026-12-17 三层证据等级改动后）；合成四分支退出码保持（cache/preempt → `Suspected*`）；真实采集/Orin 数字未出前不写进结论或简历。
+- **测试与数字**：31 项 / 8 组（2026-12-17 三层证据等级 + 应用排队候选/多因拒判）；合成 profile 退出码保持（cache/preempt/queue → `Suspected*`，mixed/skew 见 CLI 表）；`tools/diagnosis_matrix.py` 为合成注入自检 9/9，不是真实内核准确率；真实采集/Orin 数字未出前不写进结论或简历。

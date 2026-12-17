@@ -85,6 +85,32 @@ void test_gate() {
     CHECK(std::string(verdict_level(Verdict::ConfirmedCacheContention)) == "Confirmed");
     PASS("gate: Confirmed requires both controlled intervention and replication");
 
+    // 应用层回调排队：测得 queue wait > 50us 且抢占/IPC 无异常 → SuspectedApplicationQueueing；
+    // 只有受控干预 + 重复实验才允许升级 Confirmed；未采集排队等待时不能把排队当候选。
+    WindowStats queueing = ok;
+    queueing.preempt_switches = 0;
+    queueing.callback_wait_measured = true;
+    queueing.callback_queue_wait_ns = 100000;
+    CHECK(evaluate(queueing) == Verdict::SuspectedApplicationQueueing);
+    WindowStats confirmed_queueing = queueing;
+    confirmed_queueing.intervention_tested = true;
+    confirmed_queueing.reproduced = true;
+    CHECK(evaluate(confirmed_queueing) == Verdict::ConfirmedApplicationQueueing);
+    WindowStats queue_not_measured = queueing;
+    queue_not_measured.callback_wait_measured = false;
+    CHECK(evaluate(queue_not_measured) == Verdict::ObservedTailLatency);
+    PASS("gate: application queue backlog is suspected unless causally verified");
+
+    // 多因素同时存在：抢占 + IPC 下降 + 回调排队 → 只报 ObservedTailLatency，拒绝单因归因。
+    WindowStats multi = cache;
+    multi.preempt_switches = 2;
+    multi.callback_wait_measured = true;
+    multi.callback_queue_wait_ns = 100000;
+    const GateDecision md = evaluate_with_reason(multi);
+    CHECK(md.verdict == Verdict::ObservedTailLatency);
+    CHECK(std::string(md.reason).find("multiple candidate causes") != std::string::npos);
+    PASS("gate: multiple candidate causes refuse single-cause attribution");
+
     WindowStats quiet = ok;
     quiet.p9999_jitter_ns = 50000;
     CHECK(evaluate(quiet) == Verdict::RefutedNominal);

@@ -34,11 +34,13 @@ struct Args {
 void usage() {
     std::fprintf(stderr,
                  "usage: rtopt_cli [--events in.csv] [--trace out.json] [--synthetic] [--frames N]\n"
-                 "                 [--profile nominal|cache|preempt]\n"
+                 "                 [--profile nominal|cache|preempt|queue|mixed|skew]\n"
                  "  csv columns: ts_ns,frame_id,pid,cpu,hop   (hop = 0..6)\n"
                  "                 [--trace-frames N]\n"
-                 "  --profile 只影响合成数据：nominal 正常尾延迟，cache 注入 UMA 带宽风暴的\n"
-                 "  200us 尾延迟（零抢占、IPC 掉到 0.85），preempt 注入抢占抖动\n");
+                 "  --profile 只影响合成数据：nominal 正常尾延迟；cache 注入 200us 尾延迟 +\n"
+                 "  IPC 2.20→0.85（零抢占）；preempt 注入抢占（preempt=1200, IPC 2.20→2.10）；\n"
+                 "  queue 注入回调排队等待 500us（抢占=0、IPC 不变）；mixed 同时注入抢占、IPC 下降与排队；\n"
+                 "  skew 注入跨时钟源误差 100us（应判证据不足）\n");
 }
 
 // 确定性 xorshift：仓库不需要 -pthread 之外的随机源，且结果必须可复现。
@@ -181,7 +183,8 @@ int main(int argc, char** argv) {
             args.profile = argv[++i];
             args.profile_given = true;
             if (std::strcmp(args.profile, "nominal") != 0 && std::strcmp(args.profile, "cache") != 0 &&
-                std::strcmp(args.profile, "preempt") != 0) {
+                std::strcmp(args.profile, "preempt") != 0 && std::strcmp(args.profile, "queue") != 0 &&
+                std::strcmp(args.profile, "mixed") != 0 && std::strcmp(args.profile, "skew") != 0) {
                 usage();
                 return 64;
             }
@@ -279,6 +282,19 @@ int main(int argc, char** argv) {
             ws.baseline_ipc = 2.20;
             ws.stressed_ipc = 2.10;  // 有抢占但 IPC 未显著下降
             ws.preempt_switches = 1200;
+        } else if (std::strcmp(args.profile, "queue") == 0) {
+            ws.baseline_ipc = 2.20;
+            ws.stressed_ipc = 2.20;  // 抢占与 IPC 都正常，只有应用回调排队等待
+            ws.callback_wait_measured = true;
+            ws.callback_queue_wait_ns = 500000;
+        } else if (std::strcmp(args.profile, "mixed") == 0) {
+            ws.baseline_ipc = 2.20;
+            ws.stressed_ipc = 0.85;  // 抢占 + IPC 下降 + 回调排队同时存在
+            ws.preempt_switches = 1200;
+            ws.callback_wait_measured = true;
+            ws.callback_queue_wait_ns = 500000;
+        } else if (std::strcmp(args.profile, "skew") == 0) {
+            ws.max_clock_skew_ns = 100000.0;  // 跨时钟源残差超 10us：时间戳不可比
         }
     }
     const robotrace::GateDecision decision = robotrace::evaluate_with_reason(ws);
@@ -291,9 +307,11 @@ int main(int argc, char** argv) {
                 static_cast<double>(total_hist.max()) / 1000.0, total_hist.count());
     if (args.synthetic) {
         std::printf("gate       samples=%llu drops=%llu skew=%.1fns p99.99_jitter=%lluns preempt=%llu ipc=%.2f/%.2f"
+                    " callback_wait=%s"
                     "  [synthetic-injected, marked measured for gate demo; no intervention/replication]\n",
                     u64(ws.samples), u64(ws.ringbuf_drops), ws.max_clock_skew_ns, u64(ws.p9999_jitter_ns),
-                    u64(ws.preempt_switches), ws.baseline_ipc, ws.stressed_ipc);
+                    u64(ws.preempt_switches), ws.baseline_ipc, ws.stressed_ipc,
+                    ws.callback_wait_measured ? (std::to_string(ws.callback_queue_wait_ns) + "ns").c_str() : "unknown");
     } else {
         std::printf("gate       samples=%llu; jitter=unknown (frame latency is not scheduling jitter); drops=unknown; "
                     "skew=unknown; preempt=unknown; ipc=unknown\n",

@@ -8,7 +8,7 @@ ftrace 或 GPU 数据**。规划文档 §06 要求「先抓一条短链、隔离
 > **2026-12-17 口径说明**：判定层已改为三层证据等级（Observed / Suspected / Confirmed）。本文记录的是改动前的
 > Linux 实测输出与当时的 verdict 名称；旧 `ConfirmedCacheContention` / `ConfirmedSchedulerPreemption` 在未同时声明
 > 受控干预（`intervention_tested`）与独立重复实验（`reproduced`）时，现在返回 `Suspected*`；混杂或无候选返回
-> `ObservedTailLatency`。测试数由 28 → 29，详见 [README](../README.md) 与 [DESIGN](DESIGN.md)。
+> `ObservedTailLatency`。测试数由 28 → 31（后续加入应用排队候选与多因拒判），详见 [README](../README.md) 与 [DESIGN](DESIGN.md)。
 
 本文件最初为 task-3（Linux 验证）所写；随后 task-5 按 §06 第 2 步修复了 4.4 发现的「CSV 占位归因」，
 相关语义、测试数（22→28）、30k CSV 结果与 CI 已在本文件中同步为修复后的最终状态。

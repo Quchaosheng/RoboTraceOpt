@@ -16,7 +16,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang
 
-      - name: 编译 + 跑 29 项断言
+      - name: 编译 + 跑 31 项断言
         run: CXX=clang++ ./build.sh
 
       - name: 门禁四分支冒烟（证据不足分支退出码必须是 2）
@@ -30,6 +30,9 @@ jobs:
           rc=$?
           set -e
           test "$rc" -eq 2 || { echo "证据不足应返回 2，实际 $rc"; exit 1; }
+
+      - name: 诊断正确性矩阵（合成注入 + 缺源 CSV；非真实内核准确率）
+        run: python3 tools/diagnosis_matrix.py
 
       - name: CSV 采集路径（缺跳帧必须判 incomplete）
         run: |
