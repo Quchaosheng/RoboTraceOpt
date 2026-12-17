@@ -4,7 +4,7 @@
 再在用户态做乱序重排、分位数判定和 Perfetto 可视化。目标不是"测出某个数字"，
 而是让"这一帧为什么慢"从猜测变成可复现的因果结论。
 
-C++20 主路径零第三方依赖（不需要 cmake/网络，`build.sh` 一键编译并跑完 28 项断言）。
+C++20 主路径零第三方依赖（不需要 cmake/网络，`build.sh` 一键编译并跑完 29 项断言）。
 Linux 采集侧另有 `bpf/`（eBPF CO-RE，需 libbpf/bpftool）与 `tools/perf_collector.c`（PMU，需
 `perf_event_open` 权限）：无 root 时可以编译，但加载/打开会被内核拒绝——2026-12-14 的 Ubuntu 24.04
 实测记录、精确报错与边界见 [docs/LINUX-VERIFY-2026-12-14.md](docs/LINUX-VERIFY-2026-12-14.md)。
@@ -28,7 +28,7 @@ Linux 采集侧另有 `bpf/`（eBPF CO-RE，需 libbpf/bpftool）与 `tools/perf
 
 > 仓内图：`docs/diagrams/04-robotraceopt.svg`（架构）与 `docs/diagrams/07-evidence-gate.svg`（判定层展开）；PNG 预览同目录。
 > 图源在交付包 `oss/docs/diagrams/src/`，由 `oss/docs/diagrams/build.sh` 重绘并复制到本仓（不要手改副本）。
-> 图与本文口径一致：**28 项 / 8 组、5 个来源标记默认未测、缺来源/混杂 → InsufficientEvidence、真实内核采集被权限阻塞**。
+> 图与本文口径一致：**29 项 / 8 组、5 个来源标记默认未测、三层证据等级（Observed/Suspected/Confirmed）、真实内核采集被权限阻塞**；决策树图仍是旧版 `Confirmed*` 文案，待用 `docs/diagrams/build.sh` 重绘。
 
 ## 架构速查
 
@@ -50,16 +50,16 @@ Linux 采集侧另有 `bpf/`（eBPF CO-RE，需 libbpf/bpftool）与 `tools/perf
                                                │
                     ┌──────────────────────────┼──────────────────────────┐
                     ▼                          ▼                          ▼
-            每跳 mean / P99.9           evaluate() 四种 Verdict     TraceWriter → Perfetto
+            每跳 mean / P99.9           evaluate() 三层证据门禁    TraceWriter → Perfetto
             总时延 P99.9                （次序统计量 + 来源门禁）    ph=X 切片 + ph=s/f 连线
 ```
 
 ## 构建与验证
 
 ```bash
-./build.sh                                        # 编译三个二进制 + 跑 28 项断言
+./build.sh                                        # 编译三个二进制 + 跑 29 项断言
 ./build/rtopt_cli --synthetic --trace /tmp/trace.json
-./build/rtopt_cli --synthetic --profile cache      # 演示"零抢占但 IPC 掉"的缓存污染结论
+./build/rtopt_cli --synthetic --profile cache      # 演示"零抢占但 IPC 掉" → 候选原因 SuspectedCacheContention
 ./build/rtopt_cli --events in.csv --trace /tmp/trace.json   # CSV: ts_ns,frame_id,pid,cpu,hop
 ./build/chaos_bench --seconds 1
 
@@ -93,13 +93,13 @@ CSV 采集路径、30k 用户态 CSV 必须 `InsufficientEvidence(2)`、轨迹 J
 cmake -S . -B build && cmake --build build && ctest --test-dir build
 ```
 
-### 门禁的四个分支都能跑到（合成 profile，注入输入显式标为已测，仅判定层演示）
+### 门禁的四个分支都能跑到（合成 profile，注入输入显式标为已测，仅判定层演示；未声明受控干预/重复实验，只到候选原因）
 
 | 命令 | 输入 | verdict | 退出码 |
 |---|---|---|---|
 | `--synthetic --profile nominal` | 30380 帧，P99.99 = 22.4 µs | `RefutedNominal` | 0 |
-| `--synthetic --profile cache` | 0.2% 帧 +200 µs，零抢占，IPC 2.20→0.85 | `ConfirmedCacheContention` | 0 |
-| `--synthetic --profile preempt` | 同上尾延迟，另加 1200 次抢占 | `ConfirmedSchedulerPreemption` | 0 |
+| `--synthetic --profile cache` | 0.2% 帧 +200 µs，零抢占，IPC 2.20→0.85 | `SuspectedCacheContention`（候选） | 0 |
+| `--synthetic --profile preempt` | 同上尾延迟，另加 1200 次抢占 | `SuspectedSchedulerPreemption`（候选） | 0 |
 | `--synthetic --frames 200` | 196 个窗口 < 29956 | `InsufficientEvidence` | 2 |
 
 `InsufficientEvidence` 的退出码是 `2`：1-1e-4 分位在 95% 置信度下至少需要 29956 个窗口，
@@ -118,15 +118,28 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build
 | 已测 drops > 0 / 已测对时误差 > 10 µs | `InsufficientEvidence` | `ringbuf drops > 0 ...` / `clock skew > 10us ...` |
 | 任一来源未测（含只有整帧总延迟） | `InsufficientEvidence` | `... not measured` |
 | 尾抖动 ≤ 50 µs | `RefutedNominal` | `measured tail jitter <= 50us: nominal` |
-| 抢占 > 0 且 IPC 未显著下降（≥ 基线 65%） | `ConfirmedSchedulerPreemption` | `preemption > 0 with IPC not dropped` |
-| 零抢占且 IPC < 基线 65% | `ConfirmedCacheContention` | `zero preemption with IPC dropped below 65% of baseline` |
-| 抢占 > 0 且 IPC 也 < 基线 65%（混杂），或尾超阈值但两者都不支持 | `InsufficientEvidence` | `mixed: ...` / `tail > 50us but neither ...` |
+| 抢占 > 0 且 IPC 未显著下降（≥ 基线 65%） | `SuspectedSchedulerPreemption`；若 `intervention_tested && reproduced` 则 `ConfirmedSchedulerPreemption` | `preemption > 0 with IPC not dropped ...` |
+| 零抢占且 IPC < 基线 65% | `SuspectedCacheContention`；若 `intervention_tested && reproduced` 则 `ConfirmedCacheContention` | `zero preemption with IPC dropped below 65% of baseline ...` |
+| 抢占 > 0 且 IPC 也 < 基线 65%（混杂），或尾超阈值但两者都不支持 | `ObservedTailLatency` | `mixed: ...` / `tail > 50us observed but neither ...` |
 
 `--synthetic` 的四个分支由 `--profile` 注入尾延迟/IPC/抢占，**显式标记为已测（仅用于判定层演示）**，
-因此仍走原四个分支与退出码；`--events` 的真实 CSV 只计样本数与完整帧比例，**jitter / drops / 对时 / 抢占 / IPC
+因此四分支命令与退出码不变；但未声明受控干预/重复实验，cache/preempt 只到 `Suspected*`。`--events` 的真实 CSV 只计样本数与完整帧比例，**jitter / drops / 对时 / 抢占 / IPC
 全部标 `unknown`**，不再把整帧总延迟 P99.99 填进 `p9999_jitter_ns` 冒充调度抖动，报告会打印完整帧比例、
 `unknown` 标注与 `reason`。30k 用户态探针 CSV 因此判 `InsufficientEvidence`（退出码 2）；`--profile` 在
 `--events` 路径被忽略并在 stderr 提示，不注入合成值。
+
+### 三层证据等级：Observed / Suspected / Confirmed
+
+`Verdict` 自 2026-12-17 起分三层（`verdict_level()` 可打印等级）：
+
+| 等级 | verdict | 含义 |
+| --- | --- | --- |
+| Observed | `ObservedTailLatency` | 观察到超阈值尾延迟，但原因未定（抢占与 IPC 同降混杂，或两者都不支持候选） |
+| Suspected | `SuspectedCacheContention` / `SuspectedSchedulerPreemption` | 有测量信号支持某个候选原因，尚未做因果验证 |
+| Confirmed | `ConfirmedCacheContention` / `ConfirmedSchedulerPreemption` | 候选条件成立，且 `WindowStats.intervention_tested`（受控干预）与 `reproduced`（独立重复实验）同时为 true |
+
+`intervention_tested` / `reproduced` 默认 false（未做），所以仅凭 IPC 下降或抢占计数永远只到 `Suspected*`：
+IPC 下降不单独证明缓存争用，抢占存在也不证明它是该次尾延迟主因。CLI 只从合成/CSV 输入得出 `Suspected*` / `ObservedTailLatency` / `RefutedNominal` / `InsufficientEvidence`，不会伪造 `Confirmed*`。
 
 ### 轨迹里的四种事件
 
@@ -155,10 +168,10 @@ CSV 只有时间戳：完整帧比例可以由 `complete / frames` 算出，但�
 
 | 组件 | 状态 | 证据 |
 | --- | --- | --- |
-| `./build.sh` + 测试 | **已验证（Linux）** | Ubuntu 24.04 / clang 18.1.3，零告警，`ALL PASS (28 checks)`（22 项基础上新增 6 项来源/归因断言；旧文档 21 已更正） |
-| `rtopt_cli --synthetic` | **已验证（Linux）** | 默认 31000 帧 → 30380 complete / 620 incomplete（合成器每 50 帧丢一跳），`RefutedNominal`，退出码 0；四分支与旧版一致 |
+| `./build.sh` + 测试 | **已验证（Linux 2026-12-14；macOS 2026-12-17 复跑）** | Ubuntu 24.04 / clang 18.1.3 零告警；2026-12-17 三层证据等级改动后 `ALL PASS (29 checks)`（macOS Apple clang 21 复跑） |
+| `rtopt_cli --synthetic` | **已验证（Linux）** | 默认 31000 帧 → 30380 complete / 620 incomplete（合成器每 50 帧丢一跳），`RefutedNominal`，退出码 0；四分支退出码与旧版一致（cache/preempt 现为 `Suspected*`） |
 | `rtopt_cli --trace` | **已验证（Linux）** | 截前 200 帧 → 297,364 字节 / 3992 个 `traceEvents`，`json.load` 通过 |
-| 来源标记与缺值判定 | **已验证（Linux）** | 5 个来源默认未测；缺任一来源 / 零抢占+IPC 正常 / 抢占+IPC 同降 → `InsufficientEvidence`；每结论带 `reason`；12 项 gate+provenance 断言（含 6 项新增 provenance） |
+| 来源标记与缺值判定 | **已验证（Linux）** | 5 个来源默认未测；缺任一来源 → `InsufficientEvidence`；零抢占+IPC 正常 / 抢占+IPC 同降 → `ObservedTailLatency`；仅信号支持 → `Suspected*`；每结论带 `reason`；13 项 gate+provenance 断言 |
 | `rtopt_cli --events` | **已验证（Linux）** | fixture（13 事件）→ 1 complete / 1 incomplete（`complete_ratio: 50.000%`），退出码 2；30k 帧用户态探针 CSV → 30,000 complete（`100.000%`），`InsufficientEvidence`（`reason: jitter not measured`），退出码 2；不再用占位值归因 |
 | `chaos_bench` | **已验证（Linux，降级路径）** | 见下：`policy=none`（`SCHED_FIFO`/`nice -10` 均被拒），两组都在 `SCHED_OTHER`，不是优先级 A/B |
 | `bpf/robo_causal.bpf.o` + loader | **已编译；加载被权限阻塞** | `clang -target bpf` 编出 966 KB CO-RE 对象（`.BTF`/`.BTF.ext` + 4 个探针）；`bpftool gen skeleton` + 2.3 MB loader；实跑 libbpf 报 `Operation not permitted`，退出码 1 |
@@ -209,7 +222,7 @@ CSV 只有时间戳：完整帧比例可以由 `complete / frames` 算出，但�
 
 ### 板端 / root 采集的证据边界
 
-- 本机（Ubuntu 24.04 x86_64，无 root、无 GPU）能证明的是：**编译通过、28 项断言、合成四分支、CSV 缺来源判定、Perfetto 导出、用户态探针、权限阻塞记录**。
+- 本机（Ubuntu 24.04 x86_64，无 root、无 GPU）能证明的是：**编译通过、29 项断言、合成四分支、CSV 缺来源判定、Perfetto 导出、用户态探针、权限阻塞记录**。
 - 不能证明的是：真实 eBPF 加载/attach、真实 PMU IPC/LLC、ftrace 短链、GPU 硬件时钟对时、Orin 端到端；这些都**待板端 root 采集**。
 - 板端采集后按 `board/out/<run>/BOARD-EVIDENCE.md` §6/§7/§8 与本仓 `docs/LINUX-VERIFY-2026-12-14.md` 回填；**未实际采到的来源保持未测 → `InsufficientEvidence`**，
   不得用占位 IPC/抢占/整帧延迟换一个“确定结论”。
@@ -220,7 +233,7 @@ CSV 只有时间戳：完整帧比例可以由 `complete / frames` 算出，但�
 include/robotrace/   6 个纯头文件库（event / histogram / clock_regress / admission_gate /
                      causal_dag / trace_json）—— 全部 header-only，无 .cpp
 src/                 rtopt_cli（采集→报告→Perfetto）、chaos_bench（1kHz 抖动 A/B）
-tests/test_all.cpp   28 项自写断言 / 8 组（含 6 项来源标记与缺值判定），零测试框架
+tests/test_all.cpp   29 项自写断言 / 8 组（含 6 项来源标记与缺值判定 + 三层证据等级），零测试框架
 bpf/                 Linux CO-RE 探针源码 + 用户态 loader + Makefile + setup_libbpf.sh（无 root 本地构建 libbpf）
 tools/               perf_collector.c（PMU）+ usertrace_probe.py（无 root 用户态 7 跳探针）+ Makefile
 docs/DESIGN.md       7 跳为什么这么切、门禁为什么用次序统计量、来源标记与缺值未知、sched_ext 6.12+ 与 5.15 回退

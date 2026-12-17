@@ -38,7 +38,7 @@
 ## 来源标记：缺值保持未知，不硬归因（§06 第 2 步）
 
 决策树与输入路径对照见 [07-evidence-gate.svg](diagrams/07-evidence-gate.svg)：先查样本量（≥29956），再查丢事件/对时，
-再查 5 个来源标记是否齐全，最后才按“尾抖动 ≤50µs / 抢占 / IPC 65%”归因；缺任一项或混杂 → `InsufficientEvidence`（退出码 2）。
+再查 5 个来源标记是否齐全，最后才按“尾抖动 ≤50µs / 抢占 / IPC 65%”给出三层证据等级：`Observed`（只观察到尾延迟）/ `Suspected`（有候选原因信号）/ `Confirmed`（受控干预 + 重复实验）。缺来源或样本不足 → `InsufficientEvidence`（退出码 2）。
 
 早期 `WindowStats` 只有数值字段：CSV 路径会把 `baseline_ipc/stressed_ipc` 置成 `1.00/1.00`、
 `preempt_switches=0`、`ringbuf_drops=0`、`max_clock_skew_ns=0`，并把整帧总延迟的 P99.99 填进
@@ -50,15 +50,18 @@
 
 - `WindowStats` 增加五个来源标记：`jitter_measured`、`drops_measured`、`clock_skew_measured`、
   `preempt_measured`、`ipc_measured`，**默认全为 false（未测）**；调用方必须显式声明哪些是测得的。
-- `evaluate()` 在来源不齐时一律返回 `InsufficientEvidence`；只有完整来源才允许进入
-  `RefutedNominal` / `ConfirmedSchedulerPreemption` / `ConfirmedCacheContention`。
-- 判定条件：尾抖动 ≤ 50 µs → `RefutedNominal`；抢占 > 0 且 IPC 未显著下降（≥ 基线 65%）→
-  `ConfirmedSchedulerPreemption`；零抢占且 IPC < 基线 65% → `ConfirmedCacheContention`；
-  **抢占 > 0 且 IPC 也 < 基线 65%（混杂）**，或尾超阈值但两者都不支持 → `InsufficientEvidence`。
+- `evaluate()` 在来源不齐时一律返回 `InsufficientEvidence`；只有完整来源才进入
+  `RefutedNominal` / `ObservedTailLatency` / `Suspected*` / `Confirmed*`。
+- 判定条件（2026-12-17 起三层证据等级）：尾抖动 ≤ 50 µs → `RefutedNominal`；抢占 > 0 且 IPC 未显著下降（≥ 基线 65%）→
+  `SuspectedSchedulerPreemption`；零抢占且 IPC < 基线 65% → `SuspectedCacheContention`；
+  **抢占 > 0 且 IPC 也 < 基线 65%（混杂）**，或尾超阈值但两者都不支持候选 → `ObservedTailLatency`（现象已观察、原因未定）。
+- 只有 `WindowStats.intervention_tested`（受控干预）与 `reproduced`（独立重复实验）同时为 true，
+  候选原因才升级为 `ConfirmedSchedulerPreemption` / `ConfirmedCacheContention`；两个标记默认 false。
+  IPC 下降不单独证明缓存争用，抢占存在也不证明它是该次尾延迟主因，因此仅凭这些信号永远只到 `Suspected*`。
 - 新增 `evaluate_with_reason()` 返回 `GateDecision{verdict, reason}`；CLI 把 `reason` 打进报告，
   让「为什么不知道」可审计（`too few samples` / `... not measured` / `mixed: ...` / `neither ...`）。
 - `--synthetic` 四个 profile 由 `--profile` 注入尾延迟/IPC/抢占：显式把这些输入标为已测（**仅判定层演示**），
-  因此四分支与退出码不变。`--events` 的真实 CSV 只计 samples 与完整帧比例；jitter、drops、对时、抢占、IPC
+  四分支退出码不变；未声明受控干预/重复实验，cache/preempt 只到 `Suspected*`。`--events` 的真实 CSV 只计 samples 与完整帧比例；jitter、drops、对时、抢占、IPC
   全部保持未测，报告标 `unknown`，不再把整帧总延迟填进 `p9999_jitter_ns`。`--events` 还忽略 `--profile`
   并提示，避免合成 profile 混进真实数据。
 
@@ -97,4 +100,4 @@ GPU 硬件时钟和 `CLOCK_MONOTONIC_RAW` 是两个晶振：斜率差 1e-6 在 1
   脚本不自动 `sudo`、不伪造失败；非 root 或 dry-run 如实记 SKIP。完整步骤/失败表/红线见 `board/BOARD-RUNBOOK.md`。
 - **口径**：只有真实采集到的数值才能把来源标记置 true；CSV/占位/整帧延迟只能得到 `InsufficientEvidence`。
   `chaos_bench` 在无 root 时应读作 `policy=none`/`SCHED_OTHER` 降级路径，不是优先级 A/B。
-- **测试与数字**：28 项 / 8 组保持；合成四分支与退出码保持；真实采集/Orin 数字未出前不写进结论或简历。
+- **测试与数字**：29 项 / 8 组（2026-12-17 三层证据等级改动后）；合成四分支退出码保持（cache/preempt → `Suspected*`）；真实采集/Orin 数字未出前不写进结论或简历。
