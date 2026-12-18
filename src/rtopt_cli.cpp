@@ -5,9 +5,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "robotrace/admission_gate.hpp"
+#include "robotrace/agent_trace.hpp"
 #include "robotrace/causal_dag.hpp"
 #include "robotrace/event.hpp"
 #include "robotrace/histogram.hpp"
@@ -23,24 +25,36 @@ using robotrace::Verdict;
 
 struct Args {
     const char* events{nullptr};
+    const char* agent_events{nullptr};
     const char* trace{nullptr};
     const char* profile{"nominal"};
     bool profile_given{false};
-    bool synthetic{true};
+    bool synthetic{false};           // 必须显式 --synthetic；无参数不再默认跑合成器
+    bool frames_given{false};
+    bool trace_frames_given{false};
     std::size_t frames{31000};       // 默认足够撑起 1-1e-4 分位的置信门禁
     std::size_t trace_frames{200};   // 轨迹只截前 200 帧，避免几十 MB 的 JSON
 };
 
-void usage() {
-    std::fprintf(stderr,
-                 "usage: rtopt_cli [--events in.csv] [--trace out.json] [--synthetic] [--frames N]\n"
+void usage(std::FILE* out = stderr) {
+    std::fprintf(out,
+                 "usage: rtopt_cli --synthetic [--frames N] [--trace out.json] [--trace-frames N]\n"
                  "                 [--profile nominal|cache|preempt|queue|mixed|skew]\n"
-                 "  csv columns: ts_ns,frame_id,pid,cpu,hop   (hop = 0..6)\n"
-                 "                 [--trace-frames N]\n"
+                 "       rtopt_cli --events in.csv [--trace out.json] [--trace-frames N]\n"
+                 "       rtopt_cli --agent-events in.ndjson [--trace out.json]\n"
+                 "       rtopt_cli --help\n"
+                 "  exactly one input is required: --synthetic (explicit), --events <csv>, or --agent-events <ndjson>.\n"
+                 "  csv columns: ts_ns,frame_id,pid,cpu,hop   (hop = 0..6; legacy 7-hop path)\n"
+                 "  --profile and --frames only apply to --synthetic; --trace-frames only applies to --synthetic/--events.\n"
                  "  --profile 只影响合成数据：nominal 正常尾延迟；cache 注入 200us 尾延迟 +\n"
                  "  IPC 2.20→0.85（零抢占）；preempt 注入抢占（preempt=1200, IPC 2.20→2.10）；\n"
                  "  queue 注入回调排队等待 500us（抢占=0、IPC 不变）；mixed 同时注入抢占、IPC 下降与排队；\n"
-                 "  skew 注入跨时钟源误差 100us（应判证据不足）\n");
+                 "  skew 注入跨时钟源误差 100us（应判证据不足）\n"
+                 "  --agent-events: NDJSON, one phase boundary per line with run_id/step_id/action_id/observation_id/\n"
+                 "  phase/ts_ns (+ optional end_ns/pid/cpu); phase = plan|validate|dispatch|execute|observe|verify.\n"
+                 "  Agent path is a data interface / partial timeline slice only: no WindowStats, no causal verdict.\n"
+                 "  exit codes: 0 ok; 64 usage/argument error; 65 agent input/output error; 2 legacy gate insufficient evidence.\n"
+                 "  see docs/AGENT-TRACE.md for the input schema and missing-phase semantics.\n");
 }
 
 // 确定性 xorshift：仓库不需要 -pthread 之外的随机源，且结果必须可复现。
@@ -111,37 +125,37 @@ bool load_csv(const char* path, std::vector<Event>& out) {
     return true;
 }
 
-// 切片按事件粒度，连线连同一帧相邻两跳；时序倒退的事件不连线。
+// 切片按事件粒度；完整性与连线只看 PathResult.complete（与统计报告同一判定）。
+// 不完整帧：计数器写不完整帧自身的时间范围，不在相邻跳之间画 flow；完整帧时长取 total_ns。
 // max_frames 只截取前若干帧：轨迹是给人看的窗口，统计走全量。
-void write_trace(const char* path, std::vector<Event>& events, std::size_t max_frames) {
-    std::sort(events.begin(), events.end(), [](const Event& a, const Event& b) {
-        return a.frame_id != b.frame_id ? a.frame_id < b.frame_id : a.ts_ns < b.ts_ns;
-    });
-
+bool write_trace(const char* path, const std::vector<Event>& events, const std::vector<PathResult>& paths,
+                 std::size_t max_frames) {
     robotrace::TraceWriter w;
     std::size_t traced_frames = 0;
     std::size_t traced_events = 0;
     for (std::size_t i = 0; i < events.size();) {
         if (max_frames != 0 && traced_frames >= max_frames) break;
-        ++traced_frames;
+        const std::size_t frame_index = traced_frames++;
         std::size_t j = i;
         while (j < events.size() && events[j].frame_id == events[i].frame_id) {
             ++j;
         }
-        // 每帧一条计数器：总时延曲线（Perfetto 里画成折线，比切片更容易看趋势）
+        const bool complete = paths[frame_index].complete;
+        // 每帧一条计数器；只有完整帧才写帧总延迟（不完整帧的跨度不是有效延迟）。
         if (j > i) {
             w.counter("frame_latency_us", events[i].ts_ns / 1000,
-                      static_cast<double>(events[j - 1].ts_ns - events[i].ts_ns) / 1000.0, 0);
-            if (j - i != robotrace::kHopCount) {
+                      static_cast<double>(paths[frame_index].total_ns) / 1000.0, 0);
+            if (!complete) {
                 w.instant("incomplete_frame", events[i].ts_ns / 1000, 0);
             }
         }
         for (std::size_t k = i; k < j; ++k) {
             ++traced_events;
             const Event& e = events[k];
-            const std::uint64_t dur = (k + 1 < j && events[k + 1].ts_ns >= e.ts_ns) ? events[k + 1].ts_ns - e.ts_ns : 0;
+            const bool has_next = complete && k + 1 < j;
+            const std::uint64_t dur = has_next ? events[k + 1].ts_ns - e.ts_ns : 0;
             w.slice(robotrace::hop_name(e.hop), e.ts_ns / 1000, dur / 1000, static_cast<std::int32_t>(e.cpu));
-            if (k + 1 < j && events[k + 1].ts_ns >= e.ts_ns) {
+            if (has_next) {
                 w.flow_start(e.ts_ns / 1000, static_cast<std::int32_t>(e.cpu), e.frame_id);
                 w.flow_finish(events[k + 1].ts_ns / 1000, static_cast<std::int32_t>(events[k + 1].cpu), e.frame_id);
             }
@@ -153,12 +167,18 @@ void write_trace(const char* path, std::vector<Event>& events, std::size_t max_f
     std::FILE* fp = std::fopen(path, "wb");
     if (fp == nullptr) {
         std::fprintf(stderr, "rtopt_cli: cannot open %s for writing\n", path);
-        return;
+        return false;
     }
-    std::fwrite(json.data(), 1, json.size(), fp);
-    std::fclose(fp);
+    const bool written = std::fwrite(json.data(), 1, json.size(), fp) == json.size();
+    const bool flushed = std::fflush(fp) == 0;
+    const bool closed = std::fclose(fp) == 0;
+    if (!written || !flushed || !closed) {
+        std::fprintf(stderr, "rtopt_cli: write failed for %s\n", path);
+        return false;
+    }
     std::printf("trace: %s (%zu bytes, %zu events, %zu frames)\n", path, json.size(), traced_events,
                 traced_frames);
+    return true;
 }
 
 unsigned long long u64(std::uint64_t v) { return static_cast<unsigned long long>(v); }
@@ -170,15 +190,18 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--events") == 0 && i + 1 < argc) {
             args.events = argv[++i];
-            args.synthetic = false;
+        } else if (std::strcmp(argv[i], "--agent-events") == 0 && i + 1 < argc) {
+            args.agent_events = argv[++i];
         } else if (std::strcmp(argv[i], "--trace") == 0 && i + 1 < argc) {
             args.trace = argv[++i];
         } else if (std::strcmp(argv[i], "--synthetic") == 0) {
             args.synthetic = true;
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             args.frames = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
+            args.frames_given = true;
         } else if (std::strcmp(argv[i], "--trace-frames") == 0 && i + 1 < argc) {
             args.trace_frames = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
+            args.trace_frames_given = true;
         } else if (std::strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
             args.profile = argv[++i];
             args.profile_given = true;
@@ -188,18 +211,78 @@ int main(int argc, char** argv) {
                 usage();
                 return 64;
             }
+        } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            usage(stdout);
+            return 0;
         } else {
             usage();
             return 64;
         }
     }
-    if (args.events != nullptr) {
-        args.synthetic = false;
+    // 输入必须显式且唯一；不适用开关直接报参数错误，不再「警告后忽略」。
+    const int inputs = (args.synthetic ? 1 : 0) + (args.events != nullptr ? 1 : 0) +
+                       (args.agent_events != nullptr ? 1 : 0);
+    if (inputs == 0) {
+        std::fprintf(stderr,
+                     "rtopt_cli: no input selected; pass --synthetic, --events <csv>, or --agent-events <ndjson> "
+                     "explicitly (no default synthetic run)\n");
+        usage();
+        return 64;
     }
-    if (!args.synthetic && args.profile_given) {
-        // MD §06 第 2 步：导入真实事件时禁用合成 profile。CSV 路径忽略 --profile。
-        std::fprintf(stderr, "rtopt_cli: --profile=%s 只作用于 --synthetic；--events 路径忽略（不注入 IPC/抢占）。\n",
+    if (inputs > 1) {
+        std::fprintf(stderr,
+                     "rtopt_cli: conflicting inputs; choose exactly one of --synthetic, --events, --agent-events\n");
+        return 64;
+    }
+    if (args.profile_given && !args.synthetic) {
+        std::fprintf(stderr,
+                     "rtopt_cli: --profile=%s only applies to --synthetic; it cannot be combined with --events or "
+                     "--agent-events\n",
                      args.profile);
+        return 64;
+    }
+    if (args.frames_given && !args.synthetic) {
+        std::fprintf(stderr, "rtopt_cli: --frames only applies to --synthetic\n");
+        return 64;
+    }
+    if (args.trace_frames_given && args.agent_events != nullptr) {
+        std::fprintf(stderr,
+                     "rtopt_cli: --trace-frames does not apply to --agent-events (agent trace exports all observed "
+                     "steps)\n");
+        return 64;
+    }
+
+    if (args.agent_events != nullptr) {
+        // Agent 阶段部分时间线：独立数据接口。不构造 WindowStats、不调用 evaluate()、不输出因果 verdict，
+        // 缺阶段/缺边界保持 missing/unknown，不进入旧 7 跳统计或门禁。
+        std::vector<robotrace::AgentEvent> agent_events;
+        std::string err;
+        if (!robotrace::load_agent_events(args.agent_events, agent_events, err)) {
+            std::fprintf(stderr, "rtopt_cli: agent-events rejected: %s\n", err.c_str());
+            return 65;
+        }
+        const std::size_t event_count = agent_events.size();
+        std::vector<robotrace::AgentRunTrace> runs;
+        if (!robotrace::build_agent_timeline(std::move(agent_events), runs, err)) {
+            std::fprintf(stderr, "rtopt_cli: agent-events rejected: %s\n", err.c_str());
+            return 65;
+        }
+        const std::string report = robotrace::format_agent_report(runs, args.agent_events, event_count);
+        std::fwrite(report.data(), 1, report.size(), stdout);
+        if (args.trace != nullptr) {
+            std::size_t bytes = 0;
+            std::string werr;
+            if (!robotrace::write_agent_trace(args.trace, runs, bytes, werr)) {
+                std::fprintf(stderr, "rtopt_cli: %s\n", werr.c_str());
+                return 65;
+            }
+            std::size_t steps = 0;
+            for (const robotrace::AgentRunTrace& run : runs) {
+                steps += run.steps.size();
+            }
+            std::printf("trace: %s (%zu bytes, %zu runs, %zu steps)\n", args.trace, bytes, runs.size(), steps);
+        }
+        return 0;
     }
     if (args.synthetic && args.frames == 0) {
         args.frames = 31000;
@@ -217,9 +300,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    const std::vector<PathResult> paths = robotrace::build_paths(events);
-    static robotrace::Histogram<65536> hop_hist[kHopCount];
-    static robotrace::Histogram<65536> total_hist;
+    robotrace::sort_events(events);
+    const std::vector<PathResult> paths = robotrace::build_paths_from_sorted(events);
+    // CLI 离线分析可能超过旧固定容量 65536；使用不丢样本的动态直方图，
+    // 避免 ws.samples 与分位数基于不同样本集。采集热路径的固定容量类保持不变。
+    static robotrace::DynamicHistogram hop_hist[kHopCount];
+    static robotrace::DynamicHistogram total_hist;
     std::size_t complete = 0;
     std::uint64_t hop_sum[kHopCount] = {};
     std::uint64_t total_sum = 0;
@@ -264,10 +350,11 @@ int main(int argc, char** argv) {
     // - 合成 profile：显式声明所有输入已测（合成注入值），仅用于判定层四分支演示；
     // - CSV：只计 samples / 完整帧比例，jitter、drops、对时、抢占、IPC 全部保持未测（unknown）。
     //   整帧总延迟不是调度/窗口抖动，不能填进 p9999_jitter_ns 冒充。
+    const std::uint64_t total_p9999 = total_hist.quantile(0.9999);
     robotrace::WindowStats ws;
     ws.samples = complete;
     if (args.synthetic) {
-        ws.p9999_jitter_ns = total_hist.quantile(0.9999);  // 合成 profile 的注入尾延迟（窗口抖动代理）
+        ws.p9999_jitter_ns = total_p9999;  // 合成 profile 的注入尾延迟（窗口抖动代理），与报告复用同一分位
         ws.jitter_measured = true;
         ws.drops_measured = true;
         ws.clock_skew_measured = true;
@@ -303,7 +390,7 @@ int main(int argc, char** argv) {
     std::printf("\ntotal latency  mean = %.3f us  p99.9 = %.3f us  p99.99 = %.3f us  max = %.3f us  (n=%zu)\n",
                 mean_us(total_sum, complete),
                 static_cast<double>(total_hist.quantile(0.999)) / 1000.0,
-                static_cast<double>(total_hist.quantile(0.9999)) / 1000.0,
+                static_cast<double>(total_p9999) / 1000.0,
                 static_cast<double>(total_hist.max()) / 1000.0, total_hist.count());
     if (args.synthetic) {
         std::printf("gate       samples=%llu drops=%llu skew=%.1fns p99.99_jitter=%lluns preempt=%llu ipc=%.2f/%.2f"
@@ -333,7 +420,9 @@ int main(int argc, char** argv) {
     }
 
     if (args.trace != nullptr) {
-        write_trace(args.trace, events, args.trace_frames);
+        if (!write_trace(args.trace, events, paths, args.trace_frames)) {
+            return 65;
+        }
     }
     return verdict == Verdict::InsufficientEvidence ? 2 : 0;
 }

@@ -1,0 +1,11 @@
+{"run_id":"run-001","step_id":"step-1","action_id":"act-0001","observation_id":"obs-0001","phase":"execute","ts_ns":1020000000,"end_ns":1090000000,"pid":4242,"cpu":3}
+{"run_id":"run-001","step_id":"step-1","action_id":"act-0001","observation_id":"obs-0001","phase":"plan","ts_ns":1000000000,"end_ns":1010000000,"pid":4242,"cpu":3}
+{"run_id":"run-001","step_id":"step-1","action_id":"act-0001","observation_id":"obs-0001","phase":"verify","ts_ns":1095000000,"end_ns":1100000000,"pid":4242,"cpu":3}
+{"run_id":"run-001","step_id":"step-1","action_id":"act-0001","observation_id":"obs-0001","phase":"dispatch","ts_ns":1015000000,"end_ns":1020000000,"pid":4242,"cpu":3}
+{"run_id":"run-001","step_id":"step-1","action_id":"act-0001","observation_id":"obs-0001","phase":"observe","ts_ns":1090000000,"end_ns":1095000000,"pid":4242,"cpu":3}
+{"run_id":"run-001","step_id":"step-1","action_id":"act-0001","observation_id":"obs-0001","phase":"validate","ts_ns":1010000000,"end_ns":1015000000,"pid":4242,"cpu":3}
+{"run_id":"run-001","step_id":"step-2","action_id":"act-0002","observation_id":"obs-0002","phase":"observe","ts_ns":2050000000}
+{"run_id":"run-001","step_id":"step-2","action_id":"act-0002","observation_id":"obs-0002","phase":"plan","ts_ns":2000000000,"end_ns":2004000000,"pid":4242,"cpu":2}
+{"run_id":"run-001","step_id":"step-2","action_id":"act-0002","observation_id":"obs-0002","phase":"execute","ts_ns":2010000000,"end_ns":2050000000,"pid":4243,"cpu":4}
+{"run_id":"run-002","step_id":"step-1","action_id":"act-0101","observation_id":"obs-0101","phase":"validate","ts_ns":3001000000,"pid":777,"cpu":1}
+{"run_id":"run-002","step_id":"step-1","action_id":"act-0101","observation_id":"obs-0101","phase":"plan","ts_ns":3000000000,"pid":777,"cpu":1}

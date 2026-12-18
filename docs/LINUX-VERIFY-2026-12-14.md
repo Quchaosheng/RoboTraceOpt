@@ -10,6 +10,14 @@ ftrace 或 GPU 数据**。规划文档 §06 要求「先抓一条短链、隔离
 > 受控干预（`intervention_tested`）与独立重复实验（`reproduced`）时，现在返回 `Suspected*`；混杂或无候选返回
 > `ObservedTailLatency`。测试数由 28 → 31（后续加入应用排队候选与多因拒判），详见 [README](../README.md) 与 [DESIGN](DESIGN.md)。
 
+> **2026-12-17 RUA 方向补记**：RoboTraceOpt 定位更新为「机器人智能体跨层性能分析与诊断」，新增独立的
+> `--agent-events` Agent 阶段部分时间线数据接口（数据接口/时间线切片，不是真实采集器或自动归因，见
+> [AGENT-TRACE.md](AGENT-TRACE.md)）。本文件记录的 2026-12-14 Linux 实测仍是旧 7 跳/门禁路径的历史记录，未在
+> Linux 重跑。当前 CLI 契约已变化：无参数不再默认跑 synthetic（usage 错误，退出码 64）；`--events` /
+> `--agent-events` 与 `--profile` / `--frames` 等不适用组合是明确参数错误（64），不再是警告后忽略；测试数由
+> 31 → 38（新增 7 项 Agent 时间线断言）/ 9 组，另有 `tests/test_agent_trace_cli.py` 9 个 CLI 端到端用例；
+> `tools/diagnosis_matrix.py` 仍为 9/9。下文 2.3 / 4.4 等处「忽略并提示」「默认 synthetic」等描述仅代表当时行为。
+
 本文件最初为 task-3（Linux 验证）所写；随后 task-5 按 §06 第 2 步修复了 4.4 发现的「CSV 占位归因」，
 相关语义、测试数（22→28）、30k CSV 结果与 CI 已在本文件中同步为修复后的最终状态。
 

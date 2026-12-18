@@ -1,22 +1,28 @@
-# RoboTraceOpt
+# RoboTraceOpt · 机器人/智能体跨层性能分析与诊断（RUA + CUA）
 
-把一个**具身机器人单帧控制链**拆成 7 跳，用内核 eBPF 探针 + 用户态打点 + GPU 硬件时钟三源采集，
-再在用户态做乱序重排、分位数判定和 Perfetto 可视化。目标不是"测出某个数字"，
-而是让"这一帧为什么慢"从猜测变成可复现的因果结论。
+项目组合转向 **Robot-Use Agent（RUA）主导、CUA 纳入同一执行运行时** 后，RoboTraceOpt（保留仓库名）定位为**机器人/智能体跨层性能分析与诊断**。Agent 阶段时间线与领域无关，CUA 或 RUA 的调用方都可用同一组 `run_id/step_id/action_id/observation_id` 导出；但目前仍只有格式 fixture，没有真实 CUA/RUA 采集：
 
-C++20 主路径零第三方依赖（不需要 cmake/网络，`build.sh` 一键编译并跑完 31 项断言）。
+- **Agent 阶段部分时间线（新，独立数据接口）**：读取 NDJSON 阶段事件（`plan` / `validate` / `dispatch` /
+  `execute` / `observe` / `verify`），用统一 `run_id` / `step_id` / `action_id` / `observation_id` 关联，
+  缺阶段明确标 `missing`，只对真实存在的边界计算耗时，输出可读报告与 Perfetto 兼容 JSON。它**不是真实采集器、
+  不做自动归因**，也不进入旧 `WindowStats` 门禁，见 [docs/AGENT-TRACE.md](docs/AGENT-TRACE.md)。
+- **旧 7 跳硬件控制链（保留，语义未改）**：把具身机器人单帧控制链拆成 7 跳，用内核 eBPF 探针 + 用户态打点 +
+  GPU 硬件时钟三源采集，在用户态做乱序重排、分位数判定和 Perfetto 可视化；证据不足时明确说不知道，不硬归因。
+
+C++20 主路径零第三方依赖（不需要 cmake/网络，`build.sh` 一键编译并跑完 39 项断言）。
 Linux 采集侧另有 `bpf/`（eBPF CO-RE，需 libbpf/bpftool）与 `tools/perf_collector.c`（PMU，需
 `perf_event_open` 权限）：无 root 时可以编译，但加载/打开会被内核拒绝——2026-12-14 的 Ubuntu 24.04
 实测记录、精确报错与边界见 [docs/LINUX-VERIFY-2026-12-14.md](docs/LINUX-VERIFY-2026-12-14.md)。
 
-## 分层（4 层，每层都能单独验证）
+## 分层与组件（每层都能单独验证）
 
 | 层 | 职责 | 代码 | 怎么验证 |
 |---|---|---|---|
 | 采集层 | 内核探针 → ringbuf 事件（`sched_switch` / 直接回收 / CAN 发送） | `bpf/robo_causal.bpf.c` + `bpf/loader/` | **Linux 已编译**（clang 18 + libbpf 1.3.0）；`make -C bpf` 一键构建；**加载被 EPERM 阻塞**，见 Linux 验证文档 |
 | 关联层 | 乱序事件 → 7 跳单帧路径，缺跳/倒序判 incomplete | `causal_dag.hpp` | `test_all.cpp` |
-| 判定层 | 次序统计量证据门禁 + 来源标记（缺值保持未知）+ 跨钟源线性回归 | `admission_gate.hpp` / `clock_regress.hpp` | 单测 + CLI 四分支 + CSV `unknown` 路径 |
-| 导出层 | Perfetto 兼容 JSON（切片 / 因果连线 / 计数器 / 瞬时事件四种） | `trace_json.hpp` | `--trace` + `json.load` |
+| 判定层 | 次序统计量证据门禁 + 来源标记（缺值保持未知）+ 跨钟源线性回归 | `admission_gate.hpp` / `clock_regress.hpp` | 单测 + CLI profile 分支 + CSV `unknown` 路径 |
+| 导出层（旧 7 跳） | Perfetto 兼容 JSON（切片 / 因果连线 / 计数器 / 瞬时事件四种） | `trace_json.hpp` | `--trace` + `json.load` |
+| Agent 阶段时间线（RUA/CUA 通用，新） | NDJSON 阶段边界 → 按 run/step 配对 + fail-closed 校验 → 报告 + Perfetto 兼容 JSON | `agent_trace.hpp` | `--agent-events` + `tests/test_agent_trace_cli.py`；**数据接口，不是真实采集器/自动归因** |
 | PMU 采集 | `perf_event_open` 读 cycles / instructions / LLC-miss → IPC | `tools/perf_collector.c` | **Linux 已编译**；实跑 `perf_event_open` → `EPERM`（`perf_event_paranoid=4`）；`make -C tools` |
 | 无 root 替代 | 用户态 7 跳探针：真实 `CLOCK_MONOTONIC` + 真实 socket 阻塞唤醒 | `tools/usertrace_probe.py` | 已跑 30k 帧；**不是内核采集**，不能作调度/PMU 归因 |
 
@@ -28,7 +34,8 @@ Linux 采集侧另有 `bpf/`（eBPF CO-RE，需 libbpf/bpftool）与 `tools/perf
 
 > 仓内图：`docs/diagrams/04-robotraceopt.svg`（架构）与 `docs/diagrams/07-evidence-gate.svg`（判定层展开）；PNG 预览同目录。
 > 图源在交付包 `oss/docs/diagrams/src/`，由 `oss/docs/diagrams/build.sh` 重绘并复制到本仓（不要手改副本）。
-> 图与本文口径一致：**31 项 / 8 组、5 个来源标记默认未测、三层证据等级（Observed/Suspected/Confirmed）、真实内核采集被权限阻塞**；决策树图仍是旧版 `Confirmed*` 文案，待用 `docs/diagrams/build.sh` 重绘。
+> 图源不随本次文档更新重绘：图中仍可能显示旧测试数或旧 CLI 口径；当前口径以本文与
+> [docs/AGENT-TRACE.md](docs/AGENT-TRACE.md) 为准（**39 项 / 9 组、`--synthetic` 必须显式、`--agent-events` 独立数据接口**）。
 
 ## 架构速查
 
@@ -57,10 +64,12 @@ Linux 采集侧另有 `bpf/`（eBPF CO-RE，需 libbpf/bpftool）与 `tools/perf
 ## 构建与验证
 
 ```bash
-./build.sh                                        # 编译三个二进制 + 跑 31 项断言
+./build.sh                                        # 编译三个二进制 + 跑 39 项断言
 ./build/rtopt_cli --synthetic --trace /tmp/trace.json
 ./build/rtopt_cli --synthetic --profile cache      # 演示"零抢占但 IPC 掉" → 候选原因 SuspectedCacheContention
 ./build/rtopt_cli --events in.csv --trace /tmp/trace.json   # CSV: ts_ns,frame_id,pid,cpu,hop
+./build/rtopt_cli --agent-events tests/fixtures/agent_trace.ndjson --trace /tmp/agent_trace.json  # RUA 阶段部分时间线（数据接口）
+python3 tests/test_agent_trace_cli.py             # Agent 阶段 CLI 端到端自检（含 Perfetto JSON 解析）
 ./build/chaos_bench --seconds 1
 python3 tools/diagnosis_matrix.py             # 门禁诊断正确性矩阵自检（合成注入 + 缺源 CSV，非真实内核准确率）
 
@@ -70,6 +79,10 @@ make -C bpf check                                 # 打印本机 paranoid / unpr
 make -C tools && ./build/perf_collector --help    # PMU 采集器（需要 root/CAP_PERFMON）
 python3 tools/usertrace_probe.py --frames 200 --out build/usertrace_200.csv  # 无 root 用户态 7 跳探针（占位语义，见文档）
 ```
+
+> 输入必须显式指定：`rtopt_cli` 无参数不再默认跑合成器，而是打印 usage 并返回 64（退出码约定见
+> [docs/AGENT-TRACE.md](docs/AGENT-TRACE.md) §6）。`--profile` / `--frames` 只适用于 `--synthetic`，
+> `--trace-frames` 只适用于 `--synthetic` / `--events`；不适用组合是明确参数错误（64），不再警告后忽略。
 
 **板端 / root 采集入口（交付包 `oss/board/`，仅本地包内有效）**：
 
@@ -94,7 +107,7 @@ CSV 采集路径、30k 用户态 CSV 必须 `InsufficientEvidence(2)`、轨迹 J
 cmake -S . -B build && cmake --build build && ctest --test-dir build
 ```
 
-### 门禁的四个分支都能跑到（合成 profile，注入输入显式标为已测，仅判定层演示；未声明受控干预/重复实验，只到候选原因）
+### 门禁的六个 profile 分支都能跑到（合成 profile，注入输入显式标为已测，仅判定层演示；未声明受控干预/重复实验，只到候选原因）
 
 | 命令 | 输入 | verdict | 退出码 |
 |---|---|---|---|
@@ -107,8 +120,8 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build
 | `--synthetic --frames 200` | 196 个窗口 < 29956 | `InsufficientEvidence` | 2 |
 
 `InsufficientEvidence` 的退出码是 `2`：1-1e-4 分位在 95% 置信度下至少需要 29956 个窗口，
-样本不够时门禁必须回答"不知道"，而不是拿 196 个样本外推 P99.99。默认合成数据给 31000 帧，
-就是为了让第一次运行落在确定结论上；`--frames 200` 用来看"证据不足"这条分支。
+样本不够时门禁必须回答"不知道"，而不是拿 196 个样本外推 P99.99。显式 `--synthetic` 且未给 `--frames` 时
+合成器给 31000 帧，让默认合成运行落在确定结论上；`--frames 200` 用来看"证据不足"这条分支。
 
 ### 来源标记：缺值保持未知，不硬归因
 
@@ -127,11 +140,11 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build
 | `callback_wait_measured && callback_queue_wait_ns > 50µs`，且抢占/IPC 正常 | `SuspectedApplicationQueueing`；若 `intervention_tested && reproduced` 则 `ConfirmedApplicationQueueing` | `callback queue wait > 50us ...` |
 | 抢占 > 0 且 IPC 也 < 65%（混杂），回调排队与其它候选并存（多因素），或尾超阈值但无任何候选 | `ObservedTailLatency` | `mixed: ...` / `multiple candidate causes: ...` / `tail > 50us observed but neither ...` |
 
-`--synthetic` 的四个分支由 `--profile` 注入尾延迟/IPC/抢占，**显式标记为已测（仅用于判定层演示）**，
+`--synthetic` 的六个 profile 分支由 `--profile` 注入尾延迟/IPC/抢占/排队，**显式标记为已测（仅用于判定层演示）**，
 因此四分支命令与退出码不变；但未声明受控干预/重复实验，cache/preempt 只到 `Suspected*`。`--events` 的真实 CSV 只计样本数与完整帧比例，**jitter / drops / 对时 / 抢占 / IPC
 全部标 `unknown`**，不再把整帧总延迟 P99.99 填进 `p9999_jitter_ns` 冒充调度抖动，报告会打印完整帧比例、
-`unknown` 标注与 `reason`。30k 用户态探针 CSV 因此判 `InsufficientEvidence`（退出码 2）；`--profile` 在
-`--events` 路径被忽略并在 stderr 提示，不注入合成值。
+`unknown` 标注与 `reason`。30k 用户态探针 CSV 因此判 `InsufficientEvidence`（退出码 2）；`--profile` 与
+`--events` / `--agent-events` 组合是明确参数错误（退出码 64），不再警告后忽略，也不注入合成值。
 
 ### 三层证据等级：Observed / Suspected / Confirmed
 
@@ -146,6 +159,27 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build
 `intervention_tested` / `reproduced` 默认 false（未做），所以仅凭 IPC 下降或抢占计数永远只到 `Suspected*`：
 IPC 下降不单独证明缓存争用，抢占存在也不证明它是该次尾延迟主因。CLI 只从合成/CSV 输入得出 `Suspected*` / `ObservedTailLatency` / `RefutedNominal` / `InsufficientEvidence`，不会伪造 `Confirmed*`。
 
+### Agent 阶段部分时间线（RUA 主导方向）
+
+```bash
+./build/rtopt_cli --agent-events tests/fixtures/agent_trace.ndjson --trace /tmp/agent_trace.json
+```
+
+输入是 NDJSON：每行一个真实阶段边界，必填 `run_id` / `step_id` / `action_id` / `observation_id` /
+`phase` / `ts_ns`，可选 `end_ns` / `pid` / `cpu`；`phase ∈ plan, validate, dispatch, execute, observe, verify`。
+输出按 `(run_id, step_id)` 排序，逐步打印 `present` / `missing` 阶段与耗时，并写出 Perfetto 兼容 JSON
+（`ph=X` 切片、`phase_start_only` / `agent_step_incomplete` 瞬时标注、run/step 轨道元数据）。
+
+- **缺阶段不计 0**：`missing` 只列名字，不生成 phase 行；该 step 没有任何 `end_ns` 边界时
+  `elapsed_ns` 为 `unknown`，有边界时也只是 `max(end_ns) − min(ts_ns)` 的**已观测边界跨度**。
+- **不伪造因果/测量**：不输出 `ph=s/f` 因果 flow、不写 `"cat":"causal"`、不构造 `WindowStats`、
+  不置任何 measured 标记、不打印 `verdict` / `level` / `gate` 行；Agent 输入不会进入旧门禁结论。
+- **fail-closed**：重复同阶段、同一 step 的 `action_id` / `observation_id` 冲突、时间倒序/重叠、
+  `end_ns < ts_ns`、缺失/空关联 id、NaN/小数/负数/溢出、畸形行、未知字段一律报错并返回 65，
+  不输出部分报告、不写 trace。
+- 定位与边界：这是**数据接口 / 时间线切片**，不是真实 RUA 采集器，也未接任何真实 agent 框架；
+  schema 全文、示例、缺失语义与未验证边界见 [docs/AGENT-TRACE.md](docs/AGENT-TRACE.md)。
+
 ### 轨迹里的四种事件
 
 | ph | 用途 | 本仓怎么用 |
@@ -155,6 +189,8 @@ IPC 下降不单独证明缓存争用，抢占存在也不证明它是该次尾�
 | `C` | 计数器（画成曲线） | 每帧 `frame_latency_us`，可再挂 `llc_miss_rate` |
 | `i` | 瞬时事件 | 缺跳帧打一个 `incomplete_frame` |
 
+旧链路完整性只认 `PathResult.complete`：不完整帧（缺跳、重复 hop、时间倒序/相等）不画 `s/f` 因果连线，也不写有效帧延迟（计数器记 0）；`--trace` 写入失败（打不开、`fwrite`/`fflush`/`fclose` 失败）返回退出码 65。
+
 200 帧的默认轨迹：297,364 字节 / 3992 个 `traceEvents` = 1396 切片 + 2392 条 flow（s/f 各 1196）
 + 200 个计数器 + 4 个瞬时事件（`json.load` 通过）。
 
@@ -162,7 +198,8 @@ IPC 下降不单独证明缓存争用，抢占存在也不证明它是该次尾�
 `WindowStats::stressed_ipc`（并需置 `ipc_measured=true`）——否则那个字段只能手填，而手填的数字经不起追问。
 无 `perf_event` 权限时它不会输出任何数字，而是以退出码 1 报 `EPERM`（2026-12-14 实跑即如此）。
 
-`--frames` 与 `--profile` 都是合成器开关，只影响 `--synthetic`；`--events` 路径忽略 `--profile` 并在 stderr 提示。
+`--frames` 与 `--profile` 都是合成器开关，只影响 `--synthetic`；与 `--events` / `--agent-events` 组合会返回
+参数错误（退出码 64）。无参数运行返回 usage 错误（64），不会默认跑合成器。
 CSV 只有时间戳：完整帧比例可以由 `complete / frames` 算出，但丢事件数、对时误差、抢占计数与 IPC 未知
 （报告标 `unknown`）；整帧总延迟 P99.99 只作为帧时延展示，不能冒充调度抖动，因此 CSV 报告不做抢占/缓存归因。
 
@@ -173,9 +210,10 @@ CSV 只有时间戳：完整帧比例可以由 `complete / frames` 算出，但�
 
 | 组件 | 状态 | 证据 |
 | --- | --- | --- |
-| `./build.sh` + 测试 | **已验证（Linux 2026-12-14；macOS 2026-12-17 复跑）** | Ubuntu 24.04 / clang 18.1.3 零告警；2026-12-17 加入应用排队候选与多因拒判后 `ALL PASS (31 checks)`（macOS Apple clang 21 复跑） |
-| `rtopt_cli --synthetic` | **已验证（Linux）** | 默认 31000 帧 → 30380 complete / 620 incomplete（合成器每 50 帧丢一跳），`RefutedNominal`，退出码 0；四分支退出码与旧版一致（cache/preempt 现为 `Suspected*`） |
+| `./build.sh` + 测试 | **已验证（Linux 2026-12-14；macOS 2026-12-17 复跑）** | Ubuntu 24.04 / clang 18.1.3 零告警；2026-12-17 加入应用排队候选与多因拒判后 `ALL PASS (31 checks)`；加入 Agent 阶段测试与动态直方图后 `ALL PASS (39 checks)` / 9 组（macOS Apple clang 复跑） |
+| `rtopt_cli --synthetic` | **已验证（Linux）** | 未给 `--frames` 时 31000 帧 → 30380 complete / 620 incomplete（合成器每 50 帧丢一跳），`RefutedNominal`，退出码 0；各 profile 退出码与旧版一致（cache/preempt 现为 `Suspected*`） |
 | `rtopt_cli --trace` | **已验证（Linux）** | 截前 200 帧 → 297,364 字节 / 3992 个 `traceEvents`，`json.load` 通过 |
+| `rtopt_cli --agent-events`（RUA 数据接口） | **已验证（macOS 2026-12-17，格式 fixture；非真实采集）** | `tests/fixtures/agent_trace.ndjson`（11 行 / 2 run / 3 step）：完整链 `elapsed_ns=100000000`、缺阶段 `missing: validate,dispatch,verify`、只有起点边界 `elapsed_ns: unknown`；Perfetto JSON 18 个事件 `json.load` 通过（8 个 X + 5 个 i + 5 个 M，无因果 flow）；`tests/test_agent_trace_cli.py` 9/9；**不是真实 agent 测量或因果归因** |
 | 来源标记与缺值判定 | **已验证（Linux）** | 5 个来源默认未测；缺任一来源 → `InsufficientEvidence`；零抢占+IPC 正常 / 抢占+IPC 同降 → `ObservedTailLatency`；仅信号支持 → `Suspected*`；新增回调排队（`callback_wait_measured`）候选与多因拒绝单因；每结论带 `reason`；15 项 gate+provenance 断言；`tools/diagnosis_matrix.py` 9/9 场景一致 |
 | `rtopt_cli --events` | **已验证（Linux）** | fixture（13 事件）→ 1 complete / 1 incomplete（`complete_ratio: 50.000%`），退出码 2；30k 帧用户态探针 CSV → 30,000 complete（`100.000%`），`InsufficientEvidence`（`reason: jitter not measured`），退出码 2；不再用占位值归因 |
 | `chaos_bench` | **已验证（Linux，降级路径）** | 见下：`policy=none`（`SCHED_FIFO`/`nice -10` 均被拒），两组都在 `SCHED_OTHER`，不是优先级 A/B |
@@ -227,7 +265,7 @@ CSV 只有时间戳：完整帧比例可以由 `complete / frames` 算出，但�
 
 ### 板端 / root 采集的证据边界
 
-- 本机（Ubuntu 24.04 x86_64，无 root、无 GPU）能证明的是：**编译通过、31 项断言、合成分支（nominal/cache/preempt/queue/mixed/skew）、诊断正确性矩阵 9/9 自检、CSV 缺来源判定、Perfetto 导出、用户态探针、权限阻塞记录**。
+- 本机（Ubuntu 24.04 x86_64，无 root、无 GPU；2026-12-17 macOS 复跑）能证明的是：**编译通过、39 项断言、Agent 阶段 CLI 自检 9/9（仅格式 fixture）、合成分支（nominal/cache/preempt/queue/mixed/skew）、诊断正确性矩阵 9/9 自检、CSV 缺来源判定、Perfetto 导出、用户态探针、权限阻塞记录**。
 - 不能证明的是：真实 eBPF 加载/attach、真实 PMU IPC/LLC、ftrace 短链、GPU 硬件时钟对时、Orin 端到端；这些都**待板端 root 采集**。
 - 板端采集后按 `board/out/<run>/BOARD-EVIDENCE.md` §6/§7/§8 与本仓 `docs/LINUX-VERIFY-2026-12-14.md` 回填；**未实际采到的来源保持未测 → `InsufficientEvidence`**，
   不得用占位 IPC/抢占/整帧延迟换一个“确定结论”。
@@ -235,13 +273,16 @@ CSV 只有时间戳：完整帧比例可以由 `complete / frames` 算出，但�
 ## 目录
 
 ```
-include/robotrace/   6 个纯头文件库（event / histogram / clock_regress / admission_gate /
-                     causal_dag / trace_json）—— 全部 header-only，无 .cpp
+include/robotrace/   7 个纯头文件库（event / histogram / clock_regress / admission_gate /
+                     causal_dag / trace_json / agent_trace）—— 全部 header-only，无 .cpp
 src/                 rtopt_cli（采集→报告→Perfetto）、chaos_bench（1kHz 抖动 A/B）
-tests/test_all.cpp   31 项自写断言 / 8 组（含 6 项来源标记与缺值判定 + 三层证据等级 + 应用排队/多因拒判），零测试框架
+tests/test_all.cpp   39 项自写断言 / 9 组（含 6 项来源标记与缺值判定 + 三层证据等级 + 应用排队/多因拒判 + 7 项 Agent 阶段时间线断言 + 动态直方图长样本断言），零测试框架
+tests/test_agent_trace_cli.py  Agent 阶段 CLI 端到端自检 9 例（std lib unittest：报告、Perfetto JSON、fail-closed、参数契约）
+tests/fixtures/agent_trace.ndjson  Agent 阶段 NDJSON 格式 fixture（完整链 / 缺阶段 / 只有起点边界；非真实采集）
 bpf/                 Linux CO-RE 探针源码 + 用户态 loader + Makefile + setup_libbpf.sh（无 root 本地构建 libbpf）
 tools/               perf_collector.c（PMU）+ usertrace_probe.py（无 root 用户态 7 跳探针）+ Makefile
-docs/DESIGN.md       7 跳为什么这么切、门禁为什么用次序统计量、来源标记与缺值未知、sched_ext 6.12+ 与 5.15 回退
+docs/AGENT-TRACE.md  Agent 阶段输入 schema、示例、校验规则、缺失语义、Perfetto 约定与未验证边界
+docs/DESIGN.md       机器人智能体跨层分析定位、Agent 阶段部分时间线设计、旧 7 跳 DAG、门禁次序统计量、来源标记与缺值未知、sched_ext 6.12+ 与 5.15 回退
 docs/LINUX-VERIFY-2026-12-14.md   Linux 实测/阻塞/边界、与 §06 的对应、合回公开仓建议
 third_party/         本地 libbpf 源码与构建产物（.gitignore，不入库）
 ```
