@@ -1,10 +1,43 @@
-# DESIGN
+# DESIGN · 机器人智能体跨层性能分析与诊断
 
-> 图：[架构与采集/关联/判定/导出](diagrams/04-robotraceopt.svg)（`diagrams/04-robotraceopt.svg`）、
+> 定位：项目组合转向 **Robot-Use Agent（RUA）主导** 后，RoboTraceOpt（保留仓库名）定位为**机器人智能体跨层
+> 性能分析与诊断**。本文先说明新的 Agent 阶段部分时间线数据接口，再保留旧 7 跳硬件控制链的设计与证据边界。
+> 旧采集/判定/导出语义不变，真实 eBPF/PMU/7 跳权限问题本次未解决。
+
+> 图（旧 7 跳路径，图源未随本文重绘）：[架构与采集/关联/判定/导出](diagrams/04-robotraceopt.svg)（`diagrams/04-robotraceopt.svg`）、
 > [证据门禁决策树与来源口径](diagrams/07-evidence-gate.svg)（`diagrams/07-evidence-gate.svg`）；PNG 预览同目录。
-> 图源在交付包 `oss/docs/diagrams/src/`，重绘见 `oss/docs/diagrams/README.md`；本文与图、README、`docs/LINUX-VERIFY-2026-12-14.md` 口径一致。
+> 图源在交付包 `oss/docs/diagrams/src/`，重绘见 `oss/docs/diagrams/README.md`；当前 CLI/测试口径以本文、README 与
+> [AGENT-TRACE.md](AGENT-TRACE.md) 为准。
 
-## 为什么按 7 跳切 DAG
+## Agent 阶段部分时间线（RUA 主导方向，独立数据接口）
+
+新入口是 `rtopt_cli --agent-events <file.ndjson> [--trace out.json]`，实现在独立头文件
+`include/robotrace/agent_trace.hpp`（header-only），**不改旧 `Hop` 枚举、`causal_dag.hpp`、`WindowStats`
+与门禁语义**。它只做四件事：严格解析 NDJSON → 按 `(run_id, step_id)` 配对与 fail-closed 校验 → 打印
+present/missing 阶段与边界耗时 → 导出 Perfetto 兼容 JSON。
+
+为什么独立于旧 7 跳：
+
+- 观测对象从「单帧硬件控制链的 7 个跳」扩到「Agent 执行阶段」：`plan` / `validate` / `dispatch` /
+  `execute` / `observe` / `verify`。二者阶段语义、关联 id（`run_id` / `step_id` / `action_id` /
+  `observation_id`）和缺失语义都不同，复用 `Hop` 会污染旧路径。
+- Agent 输入是**部分时间线**：阶段可缺失、可只观测到开始边界（没有 `end_ns`）。因此不能把缺失阶段补 0，
+  也不能把只观测到的边界跨度冒充任务总时长；`elapsed_ns` 只在至少存在一个 `end_ns` 时按
+  `max(end_ns) − min(ts_ns)` 计算，否则为 `unknown`。缺失阶段不参与 min/max。
+- Agent 输入**不构造 `WindowStats`、不置任何 measured 标记、不调用 `evaluate()`、不打印
+  `gate` / `verdict` / `level`**；导出不写 `ph=s/f` 因果 flow、不写 `"cat":"causal"`。报告里的
+  `agent_step_incomplete` 只是锚在真实观测边界上的「该 step 缺少哪些阶段」注释，不是测量值也不是因果边。
+- 校验 fail-closed：未知字段/重复 key、缺失或空关联 id、未知 phase、NaN/小数/负数/溢出时间戳、
+  `end_ns < ts_ns`、同一 step 重复阶段、`action_id`/`observation_id` 冲突、规范顺序下时间倒序或重叠，
+  一律报错并返回退出码 65（无部分报告、无 trace）；参数/用法错误返回 64。
+
+诚实的边界：这是**数据接口 / 时间线切片**，不是真实 RUA 采集器，也不是自动归因；没有接任何真实 agent /
+LLM / 工具 / 机器人框架，fixture 只是按 schema 手写的格式样例。完整 schema、示例与未验证边界见
+[AGENT-TRACE.md](AGENT-TRACE.md)。旧的无参数默认 synthetic 已移除（必须显式 `--synthetic`）；`--profile` /
+`--frames` 只适用于 `--synthetic`，`--trace-frames` 只适用于 `--synthetic` / `--events`，不适用组合是明确
+参数错误，不再警告后忽略。
+
+## 旧 7 跳硬件控制链：为什么按 7 跳切 DAG（保留）
 
 见 [04-robotraceopt.svg](diagrams/04-robotraceopt.svg)：三源采集 → 乱序事件 → 7 跳单帧路径 → 来源标记门禁 → Perfetto。
 
@@ -38,7 +71,7 @@
 ## 来源标记：缺值保持未知，不硬归因（§06 第 2 步）
 
 决策树与输入路径对照见 [07-evidence-gate.svg](diagrams/07-evidence-gate.svg)：先查样本量（≥29956），再查丢事件/对时，
-再查 5 个来源标记是否齐全，最后才按“尾抖动 ≤50µs / 抢占 / IPC 65%”归因；缺任一项或混杂 → `InsufficientEvidence`（退出码 2）。
+再查 5 个来源标记是否齐全，最后才按“尾抖动 ≤50µs / 抢占 / IPC 65%”给出三层证据等级：`Observed`（只观察到尾延迟）/ `Suspected`（有候选原因信号）/ `Confirmed`（受控干预 + 重复实验）。缺来源或样本不足 → `InsufficientEvidence`（退出码 2）。
 
 早期 `WindowStats` 只有数值字段：CSV 路径会把 `baseline_ipc/stressed_ipc` 置成 `1.00/1.00`、
 `preempt_switches=0`、`ringbuf_drops=0`、`max_clock_skew_ns=0`，并把整帧总延迟的 P99.99 填进
@@ -50,17 +83,22 @@
 
 - `WindowStats` 增加五个来源标记：`jitter_measured`、`drops_measured`、`clock_skew_measured`、
   `preempt_measured`、`ipc_measured`，**默认全为 false（未测）**；调用方必须显式声明哪些是测得的。
-- `evaluate()` 在来源不齐时一律返回 `InsufficientEvidence`；只有完整来源才允许进入
-  `RefutedNominal` / `ConfirmedSchedulerPreemption` / `ConfirmedCacheContention`。
-- 判定条件：尾抖动 ≤ 50 µs → `RefutedNominal`；抢占 > 0 且 IPC 未显著下降（≥ 基线 65%）→
-  `ConfirmedSchedulerPreemption`；零抢占且 IPC < 基线 65% → `ConfirmedCacheContention`；
-  **抢占 > 0 且 IPC 也 < 基线 65%（混杂）**，或尾超阈值但两者都不支持 → `InsufficientEvidence`。
+- `evaluate()` 在来源不齐时一律返回 `InsufficientEvidence`；只有完整来源才进入
+  `RefutedNominal` / `ObservedTailLatency` / `Suspected*` / `Confirmed*`。
+- 判定条件（2026-12-17 起三层证据等级）：尾抖动 ≤ 50 µs → `RefutedNominal`；抢占 > 0 且 IPC 未显著下降（≥ 基线 65%）→
+  `SuspectedSchedulerPreemption`；零抢占且 IPC < 基线 65% → `SuspectedCacheContention`；
+  测得回调排队等待 > 50 µs（`callback_wait_measured`）且抢占/IPC 正常 → `SuspectedApplicationQueueing`；
+  **抢占 > 0 且 IPC 也 < 基线 65%（混杂）**、回调排队与其他候选并存（多因素），或尾超阈值但无任何候选 →
+  `ObservedTailLatency`（现象已观察、原因未定，拒绝单因归因）。
+- 只有 `WindowStats.intervention_tested`（受控干预）与 `reproduced`（独立重复实验）同时为 true，
+  候选原因才升级为 `Confirmed*`（scheduler / cache / application queueing 均可确认）；两个标记默认 false。
+  IPC 下降不单独证明缓存争用，抢占存在也不证明它是该次尾延迟主因，因此仅凭这些信号永远只到 `Suspected*`。
 - 新增 `evaluate_with_reason()` 返回 `GateDecision{verdict, reason}`；CLI 把 `reason` 打进报告，
   让「为什么不知道」可审计（`too few samples` / `... not measured` / `mixed: ...` / `neither ...`）。
-- `--synthetic` 四个 profile 由 `--profile` 注入尾延迟/IPC/抢占：显式把这些输入标为已测（**仅判定层演示**），
-  因此四分支与退出码不变。`--events` 的真实 CSV 只计 samples 与完整帧比例；jitter、drops、对时、抢占、IPC
-  全部保持未测，报告标 `unknown`，不再把整帧总延迟填进 `p9999_jitter_ns`。`--events` 还忽略 `--profile`
-  并提示，避免合成 profile 混进真实数据。
+- `--synthetic` 的六个 profile 由 `--profile` 注入尾延迟/IPC/抢占/排队：显式把这些输入标为已测（**仅判定层演示**），
+  分支退出码不变；未声明受控干预/重复实验，cache/preempt/queue 只到 `Suspected*`。`--events` 的真实 CSV 只计 samples 与完整帧比例；jitter、drops、对时、抢占、IPC
+  全部保持未测，报告标 `unknown`，不再把整帧总延迟填进 `p9999_jitter_ns`。`--events` / `--agent-events` 与
+  `--profile` 等不适用开关组合改为明确参数错误（退出码 64），不再警告后忽略，避免合成 profile 混进真实数据。
 
 边界：真实采集接入后，`jitter_measured` 必须来自真正的窗口/调度抖动测量（例如唤醒到运行的偏差），
 `drops_measured` / `clock_skew_measured` 必须来自采集侧统计；用户态 CSV 没有这些信息，只能得到
@@ -97,4 +135,4 @@ GPU 硬件时钟和 `CLOCK_MONOTONIC_RAW` 是两个晶振：斜率差 1e-6 在 1
   脚本不自动 `sudo`、不伪造失败；非 root 或 dry-run 如实记 SKIP。完整步骤/失败表/红线见 `board/BOARD-RUNBOOK.md`。
 - **口径**：只有真实采集到的数值才能把来源标记置 true；CSV/占位/整帧延迟只能得到 `InsufficientEvidence`。
   `chaos_bench` 在无 root 时应读作 `policy=none`/`SCHED_OTHER` 降级路径，不是优先级 A/B。
-- **测试与数字**：28 项 / 8 组保持；合成四分支与退出码保持；真实采集/Orin 数字未出前不写进结论或简历。
+- **测试与数字**：39 项 / 9 组（前 31 项覆盖三层证据等级 + 应用排队候选/多因拒判；7 项 Agent 阶段时间线断言；1 项动态直方图长样本断言），另有 `tests/test_agent_trace_cli.py` 9 个 CLI 端到端用例（含 Perfetto JSON `json.load`、显式输入/参数错误契约、fail-closed 输入）。合成 profile 退出码保持（cache/preempt/queue → `Suspected*`，mixed/skew 见 CLI 表）；`tools/diagnosis_matrix.py` 为合成注入自检 9/9，不是真实内核准确率；Agent 入口仅格式 fixture 验证，不是真实 agent 采集或因果归因；真实采集/Orin 数字未出前不写进结论或简历。
