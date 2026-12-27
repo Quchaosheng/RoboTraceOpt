@@ -1,0 +1,212 @@
+# Agent 阶段部分时间线（RUA / CUA 通用）
+
+> 定位：RoboTraceOpt 现定位为 **机器人/智能体跨层性能分析与诊断**（RUA 主导，CUA 共用执行运行时；该接口与领域无关）。
+> 本文描述的 Agent 阶段入口是一条**独立、保守的数据接口**：读取 NDJSON 阶段事件、按
+> `run_id` / `step_id` 配对，输出可读报告与 Perfetto 兼容 JSON。**它不是真实采集器，不做自动归因，
+> 也不进入旧 `WindowStats` / 7 跳门禁。** 旧的 eBPF / PMU / 7 跳硬件控制链路径保留，语义未改。
+
+## 1. 做什么 / 不做什么
+
+做：
+
+- 解析每行一个 JSON 对象的 NDJSON（空行忽略，空输入报错）；
+- 用统一关联 id（`run_id`、`step_id`、`action_id`、`observation_id`）把阶段事件归到 run/step；
+- 按规范阶段顺序列出每个 step 的 present / missing 阶段，只对真实存在的边界计算耗时；
+- 导出 Perfetto 可加载的 JSON（切片 / 瞬时标注 / 轨道元数据）供时间线查看；
+- 对重复阶段、关联冲突、倒序/重叠、`end_ns < ts_ns`、缺失/空关联 id、NaN/畸形行 fail-closed
+  （明确报错、非零退出码、不输出部分报告、不写 trace）。
+
+不做（未验证边界见第 8 节）：
+
+- 不采集真实 agent / LLM / 工具 / 机器人运行数据；仓库没有接任何真实 RUA 框架；
+- 不从阶段时间线推断因果：**不输出 `ph=s/f` 因果 flow，不输出 verdict，不构造 `WindowStats`，
+  不置 `jitter_measured` / `drops_measured` / `clock_skew_measured` / `preempt_measured` /
+  `ipc_measured` / `callback_wait_measured` 等任何 measured 标记**；
+- 不做跨时钟域对时、缺失补值（不把缺失阶段当 0）、异常隔离续跑；
+- 不修改旧 7 跳（`Hop` / `causal_dag.hpp` / `admission_gate.hpp`）语义。
+
+## 2. 输入 schema（NDJSON）
+
+每行一个扁平 JSON 对象（嵌套对象/数组不支持）；空行与纯空白行忽略；空输入是错误。
+**未知字段、重复 key、尾随垃圾直接拒绝**。字段如下：
+
+| 字段 | 类型 | 必填 | 约束 / 语义 |
+|---|---|---|---|
+| `run_id` | string | 是 | 非空、无控制字符；一次 run 的关联 id |
+| `step_id` | string | 是 | 非空、无控制字符；run 内一步的关联 id |
+| `action_id` | string | 是 | 非空、无控制字符；同一 `(run_id, step_id)` 内所有事件必须一致 |
+| `observation_id` | string | 是 | 非空、无控制字符；同一 `(run_id, step_id)` 内所有事件必须一致 |
+| `phase` | string | 是 | `plan` / `validate` / `dispatch` / `execute` / `observe` / `verify` |
+| `ts_ns` | unsigned int | 是 | 阶段开始边界（纳秒）；只接受十进制整数，拒绝负数/小数/指数/NaN/溢出 |
+| `end_ns` | unsigned int | 否 | 阶段结束边界；必须 `>= ts_ns`；缺失时该阶段时长为 `unknown`（不是 0） |
+| `pid` | int | 否 | `0..2147483647`；原始进程 id，写进 Perfetto args（缺失时写 `"missing"`） |
+| `cpu` | int | 否 | `0..2147483647`；原始 CPU 编号，写进 Perfetto args（缺失时写 `"missing"`） |
+
+说明：
+
+- 所有时间戳必须来自同一时钟域（由输入方保证；本工具不做对时或换算）。
+- 字符串按 JSON 规则解码（支持 `\"`、`\\`、`\/`、`\b`、`\f`、`\n`、`\r`、`\t` 与非代理对的
+  `\uXXXX`）；控制字符（`< 0x20`）不允许出现在 id 字段。
+- 规范阶段顺序：`plan → validate → dispatch → execute → observe → verify`。
+- 一个 `(run_id, step_id)` 只描述一个 action 与一个 observation；同一 step 内出现不同
+  `action_id` / `observation_id` 视为关联冲突并失败。
+- 格式 fixture 见 [`tests/fixtures/agent_trace.ndjson`](../tests/fixtures/agent_trace.ndjson)：
+  3 个 step 分别覆盖完整链、缺阶段 + 部分缺 `end_ns`、只有起点边界。
+
+## 3. CLI 用法与示例
+
+```bash
+./build.sh
+./build/rtopt_cli --agent-events tests/fixtures/agent_trace.ndjson
+./build/rtopt_cli --agent-events tests/fixtures/agent_trace.ndjson --trace /tmp/agent_trace.json
+python3 tests/test_agent_trace_cli.py
+```
+
+输入示例（一行一个阶段边界；行顺序可以乱序）：
+
+```jsonl
+{"run_id":"run-001","step_id":"step-1","action_id":"act-0001","observation_id":"obs-0001","phase":"plan","ts_ns":1000000000,"end_ns":1010000000,"pid":4242,"cpu":3}
+{"run_id":"run-001","step_id":"step-1","action_id":"act-0001","observation_id":"obs-0001","phase":"validate","ts_ns":1010000000,"end_ns":1015000000,"pid":4242,"cpu":3}
+{"run_id":"run-001","step_id":"step-2","action_id":"act-0002","observation_id":"obs-0002","phase":"plan","ts_ns":2000000000,"end_ns":2004000000,"pid":4242,"cpu":2}
+{"run_id":"run-001","step_id":"step-2","action_id":"act-0002","observation_id":"obs-0002","phase":"observe","ts_ns":2050000000}
+```
+
+报告示例（fixture 的 stdout 节选）：
+
+```text
+=== RoboTraceOpt agent trace report ===
+source        : tests/fixtures/agent_trace.ndjson
+scope         : agent phase partial timeline (data interface + timeline slice only; not measured WindowStats; no causal verdict)
+events        : 11  runs: 2  steps: 3
+phase_order   : plan validate dispatch execute observe verify
+
+run run-001  steps=2
+  elapsed_ns: 1050000000 (observed boundary span)
+  step step-1  action_id=act-0001  observation_id=obs-0001
+    present : plan,validate,dispatch,execute,observe,verify
+    missing : none
+    phase   : plan ts_ns=1000000000 end_ns=1010000000 dur_ns=10000000
+    ...
+    elapsed_ns: 100000000 (observed boundary span)
+  step step-2  action_id=act-0002  observation_id=obs-0002
+    present : plan,execute,observe
+    missing : validate,dispatch,verify
+    phase   : plan ts_ns=2000000000 end_ns=2004000000 dur_ns=4000000
+    phase   : execute ts_ns=2010000000 end_ns=2050000000 dur_ns=40000000
+    phase   : observe ts_ns=2050000000 end_ns=unknown dur_ns=unknown
+    elapsed_ns: 50000000 (observed boundary span)
+
+run run-002  steps=1
+  elapsed_ns: unknown (no end boundary observed)
+  step step-1  action_id=act-0101  observation_id=obs-0101
+    present : plan,validate
+    missing : dispatch,execute,observe,verify
+    phase   : plan ts_ns=3000000000 end_ns=unknown dur_ns=unknown
+    phase   : validate ts_ns=3001000000 end_ns=unknown dur_ns=unknown
+    elapsed_ns: unknown (no end boundary observed)
+```
+
+Agent 模式**不会**打印 `gate` / `verdict` / `level` 行，也不会构造 `WindowStats` 或调用 `evaluate()`。
+
+## 4. 配对与校验规则（fail-closed）
+
+1. 按 `(run_id, step_id)` 字典序（字节序）排序，再按规范阶段顺序排列；同一 step 内可乱序输入，
+   但乱序只指**输入行顺序**，不豁免时间一致性检查。
+2. 同一 `(run_id, step_id)` 内所有事件必须有相同 `action_id` 和 `observation_id`，否则
+   `correlation conflict`。
+3. 同一 `(run_id, step_id, phase)` 出现两次（即使内容完全相同）→ `duplicate phase`。
+4. 阶段自身 `end_ns < ts_ns` → 解析或配对阶段即失败。
+5. 同一 step 内，按规范顺序相邻的两个 present 阶段：后者 `ts_ns` 不得小于前者 `ts_ns`
+   （`time reversal`）；前者有 `end_ns` 时，后者 `ts_ns` 不得小于前者 `end_ns`
+   （`time reversal/overlap`）。时间戳相等允许（真实零时长边界）。
+6. 缺失阶段不参与相邻检查；上面的「相邻」指相邻的 present 阶段。
+7. 任意错误：stderr 打印 `rtopt_cli: agent-events rejected: ...`（解析/重复/冲突错误带行号或
+   run/step/phase），**退出码 65**，stdout 不输出部分报告，不写出 trace 文件。
+
+## 5. 缺失与耗时语义
+
+- `present` 只列真实出现的阶段；`missing` 列出未出现的规范阶段（全部齐全时写 `none`）。
+  缺失阶段没有 `phase` 行、不补 0、不插值、不推算时长。
+- 阶段耗时 `dur_ns = end_ns - ts_ns`，仅当 `end_ns` 存在时计算；否则 `end_ns=unknown`
+  `dur_ns=unknown`，该阶段仍是 present（只观测到开始边界）。
+- step 的 `elapsed_ns`：仅当该 step 至少有一个 present 阶段带 `end_ns` 时，
+  取 `max(end_ns) − min(ts_ns)`；否则打印 `unknown (no end boundary observed)`。
+  它是**已观测边界跨度**，不是任务总时长；缺失阶段与无 `end_ns` 的阶段不会延长它。
+- run 的 `elapsed_ns`：对该 run 所有 present 阶段做同样的边界跨度计算；没有任何 `end_ns` 时为
+  `unknown`。
+- 缺失/无边界不计 0，也不据此给任何阶段贴「慢」「瓶颈」或因果结论。
+
+## 6. CLI 输入选择与退出码
+
+```text
+usage: rtopt_cli --synthetic [--frames N] [--trace out.json] [--trace-frames N]
+                 [--profile nominal|cache|preempt|queue|mixed|skew]
+       rtopt_cli --events in.csv [--trace out.json] [--trace-frames N]
+       rtopt_cli --agent-events in.ndjson [--trace out.json]
+       rtopt_cli --help
+```
+
+- **必须显式且唯一地指定** `--synthetic` / `--events` / `--agent-events` 之一；无参数不再默认运行
+  合成器，而是打印 usage 并返回 64。多个输入同时出现也是 64。
+- `--profile`、`--frames` 只适用于 `--synthetic`；与 `--events` / `--agent-events` 组合是明确参数
+  错误（64），不再「stderr 警告后忽略」。
+- `--trace-frames` 只适用于 `--synthetic` / `--events` 的旧 7 跳轨迹；与 `--agent-events` 组合
+  返回 64（Agent 轨迹导出全部已观测 step）。
+- `--trace` 需要配合某个输入使用；单独的 `--trace` 返回 64。
+- Agent 模式使用 `--trace` 写出 Perfetto JSON；写文件失败返回 65。
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | Agent 输入合法（报告/trace 成功写出）；或旧路径门禁给出非 `InsufficientEvidence` 结论 |
+| 2 | 旧 `--synthetic` / `--events` 门禁结论为 `InsufficientEvidence`（旧契约不变） |
+| 64 | 参数/用法错误：无输入、输入冲突、不适用开关、未知 flag、非法 profile |
+| 65 | Agent 输入/输出错误：文件不可读、空输入、畸形行、重复、冲突、倒序/重叠、end < start |
+
+## 7. Perfetto 导出约定
+
+- 轨道：每个 run 一个 Perfetto `pid`（`process_name = "run <run_id>"`），run 内每个 step 一个 `tid`
+  （`thread_name` 含 `step_id` / `action_id` / `observation_id`）。这些轨道编号只是展示用，
+  **不是**真实进程/线程 id；原始 `pid` / `cpu` 放在每个事件的 `args.source_pid` /
+  `args.source_cpu`（缺失时为 `"missing"`）。
+- present 且带 `end_ns` 的阶段 → `ph=X` 切片：`name=phase`，`ts=floor(ts_ns/1000)` 微秒，
+  `dur=floor((end_ns-ts_ns)/1000)` 微秒。
+- present 但没有 `end_ns` 的阶段 → `ph=i` 瞬时事件 `phase_start_only`，args 写
+  `end_ns:"missing"`、`duration_ns:"unknown"`；**不生成 0 时长切片**（不会写 `dur`）。
+- 有缺失阶段的 step → 在首个真实观测边界处放一个 `agent_step_incomplete` 瞬时标注，
+  `args.missing_phases` 列出缺失阶段，`status:"missing"`。它只是「该 step 不完整」的注释，
+  不表示缺失阶段发生在该时刻，也不是测量值。
+- 每个切片/瞬时事件的 `args` 都带 `run_id`、`step_id`、`action_id`、`observation_id`、`phase`
+  （标注事件为缺失列表）、`status`、`start_ns`、`end_ns`、`duration_ns`。
+- **不输出 `ph=s` / `ph=f` 因果 flow，不写 `"cat":"causal"`，不输出计数器**；时间线顺序只表示
+  观测到的边界先后，不代表因果边。
+- 纳秒 → 微秒只影响 Perfetto 显示取整；报告与 args 里的 `*_ns` 保留纳秒原值。
+
+## 8. 测试与验证（2026-12-17，macOS arm64 本机）
+
+```bash
+./build.sh                                # 零告警；ALL PASS (39 checks)
+python3 tests/test_agent_trace_cli.py     # 9 个 CLI 端到端用例
+./build/rtopt_cli --agent-events tests/fixtures/agent_trace.ndjson --trace /tmp/agent_trace.json
+python3 -c "import json; d=json.load(open('/tmp/agent_trace.json')); print(len(d['traceEvents']))"
+python3 tools/diagnosis_matrix.py         # 旧门禁自检 9/9，语义未变
+```
+
+覆盖：完整链、缺阶段、乱序输入、只有起点边界（时长 unknown）、重复/冲突、倒序/重叠、
+`end_ns < ts_ns`、缺失/空/非法关联 id、NaN/小数/负数/溢出/畸形 JSON/未知字段、空输入、
+无参数 usage 错误、不适用开关参数错误、旧 `--synthetic` / `--events` 行为回归、Perfetto JSON
+`json.load` 解析与结构断言。
+
+## 9. 未验证边界
+
+- **没有真实 RUA 采集数据**：没有接入任何真实 agent / LLM / 工具调用 / 机器人框架；fixture 是
+  按本文 schema 手写的格式样例，不代表真实 agent 运行测量。
+- **不是自动归因**：没有因果边、没有干预/重复实验、没有 `WindowStats` measured 标记，不能据此
+  给出「哪一阶段导致慢」的因果结论。
+- **未在 Perfetto UI 实际打开渲染**：只验证了 JSON 可被 `json.load` 解析与结构符合约定；本机没有
+  Perfetto 二进制。
+- **未做跨进程/跨时钟域对时**：时间戳可比性由输入方保证。
+- **模型范围有限**：一个 `(run_id, step_id)` 只支持一个 action 与一个 observation；多 action
+  step、重试、并行分支、缺失阶段续跑未建模（冲突时直接拒绝）。
+- **规模未验证**：一次性读入内存，无流式/背压；只在小 fixture 与少量合成用例上验证。
+- **旧路径权限问题未解决**：真实 eBPF 加载 / PMU `perf_event_open` / ftrace / GPU 硬件时钟对时
+  仍被本机权限阻塞，本次未改动旧 7 跳采集与判定语义。

@@ -12,7 +12,9 @@ namespace robotrace {
 // 四种事件覆盖了实际排障需要的全部形态。
 class TraceWriter {
  public:
-    void slice(const char* name, std::uint64_t ts_us, std::uint64_t dur_us, std::int32_t tid) {
+    // pid / args_json（完整 JSON 对象文本）可选：默认 pid=1、无 args，旧 7 跳调用输出保持不变。
+    void slice(const char* name, std::uint64_t ts_us, std::uint64_t dur_us, std::int32_t tid,
+               std::int32_t pid = 1, const std::string& args_json = {}) {
         comma();
         body_ += "{\"name\":\"";
         append_escaped(body_, name);
@@ -20,8 +22,14 @@ class TraceWriter {
         body_ += std::to_string(ts_us);
         body_ += ",\"dur\":";
         body_ += std::to_string(dur_us);
-        body_ += ",\"pid\":1,\"tid\":";
+        body_ += ",\"pid\":";
+        body_ += std::to_string(pid);
+        body_ += ",\"tid\":";
         body_ += std::to_string(tid);
+        if (!args_json.empty()) {
+            body_ += ",\"args\":";
+            body_ += args_json;
+        }
         body_ += '}';
     }
 
@@ -51,15 +59,51 @@ class TraceWriter {
     }
 
     // 瞬时事件：没有时长，只标一个时刻。用于"状态切换""急停锁存"这类离散点。
-    void instant(const char* name, std::uint64_t ts_us, std::int32_t tid) {
+    void instant(const char* name, std::uint64_t ts_us, std::int32_t tid, std::int32_t pid = 1,
+                 const std::string& args_json = {}) {
         comma();
         body_ += "{\"name\":\"";
         append_escaped(body_, name);
         body_ += "\",\"ph\":\"i\",\"s\":\"t\",\"ts\":";
         body_ += std::to_string(ts_us);
-        body_ += ",\"pid\":1,\"tid\":";
+        body_ += ",\"pid\":";
+        body_ += std::to_string(pid);
+        body_ += ",\"tid\":";
         body_ += std::to_string(tid);
+        if (!args_json.empty()) {
+            body_ += ",\"args\":";
+            body_ += args_json;
+        }
         body_ += '}';
+    }
+
+    // Perfetto / Chrome trace 的轨道元数据：进程/线程显示名。
+    void process_name(std::int32_t pid, const std::string& name) {
+        comma();
+        body_ += "{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":";
+        body_ += std::to_string(pid);
+        body_ += ",\"args\":{\"name\":";
+        body_ += quote(name);
+        body_ += "}}";
+    }
+
+    void thread_name(std::int32_t pid, std::int32_t tid, const std::string& name) {
+        comma();
+        body_ += "{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":";
+        body_ += std::to_string(pid);
+        body_ += ",\"tid\":";
+        body_ += std::to_string(tid);
+        body_ += ",\"args\":{\"name\":";
+        body_ += quote(name);
+        body_ += "}}";
+    }
+
+    // JSON 字符串字面量（含引号）：供 args 里的任意文本复用同一套转义。
+    static std::string quote(const std::string& s) {
+        std::string out = "\"";
+        append_escaped(out, s.c_str());
+        out += '"';
+        return out;
     }
 
     std::string finish() { return std::string("{\"traceEvents\":[").append(body_).append("]}"); }

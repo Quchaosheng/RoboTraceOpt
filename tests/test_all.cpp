@@ -2,10 +2,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "robotrace/admission_gate.hpp"
+#include "robotrace/agent_trace.hpp"
 #include "robotrace/causal_dag.hpp"
 #include "robotrace/clock_regress.hpp"
 #include "robotrace/event.hpp"
@@ -56,14 +58,60 @@ WindowStats preempt_measured_case() {
 
 void test_gate() {
     WindowStats ok = preempt_measured_case();
-    CHECK(evaluate(ok) == Verdict::ConfirmedSchedulerPreemption);
-    PASS("gate: confirmed scheduler preemption");
+    CHECK(evaluate(ok) == Verdict::SuspectedSchedulerPreemption);  // 只有信号，没有干预/重复实验
+    PASS("gate: scheduler preemption stays suspected without causal verification");
 
     WindowStats cache = ok;
     cache.preempt_switches = 0;
     cache.stressed_ipc = 4.0 * 0.5;
-    CHECK(evaluate(cache) == Verdict::ConfirmedCacheContention);
-    PASS("gate: confirmed cache contention");
+    CHECK(evaluate(cache) == Verdict::SuspectedCacheContention);
+    PASS("gate: cache contention stays suspected without causal verification");
+
+    // 只有受控干预 + 独立重复实验同时成立，才允许升级为 Confirmed。
+    WindowStats confirmed_preempt = ok;
+    confirmed_preempt.intervention_tested = true;
+    confirmed_preempt.reproduced = true;
+    CHECK(evaluate(confirmed_preempt) == Verdict::ConfirmedSchedulerPreemption);
+    WindowStats confirmed_cache = cache;
+    confirmed_cache.intervention_tested = true;
+    confirmed_cache.reproduced = true;
+    CHECK(evaluate(confirmed_cache) == Verdict::ConfirmedCacheContention);
+    WindowStats only_intervention = cache;
+    only_intervention.intervention_tested = true;
+    WindowStats only_replication = cache;
+    only_replication.reproduced = true;
+    CHECK(evaluate(only_intervention) == Verdict::SuspectedCacheContention);
+    CHECK(evaluate(only_replication) == Verdict::SuspectedCacheContention);
+    CHECK(std::string(verdict_level(Verdict::ObservedTailLatency)) == "Observed");
+    CHECK(std::string(verdict_level(Verdict::SuspectedCacheContention)) == "Suspected");
+    CHECK(std::string(verdict_level(Verdict::ConfirmedCacheContention)) == "Confirmed");
+    PASS("gate: Confirmed requires both controlled intervention and replication");
+
+    // 应用层回调排队：测得 queue wait > 50us 且抢占/IPC 无异常 → SuspectedApplicationQueueing；
+    // 只有受控干预 + 重复实验才允许升级 Confirmed；未采集排队等待时不能把排队当候选。
+    WindowStats queueing = ok;
+    queueing.preempt_switches = 0;
+    queueing.callback_wait_measured = true;
+    queueing.callback_queue_wait_ns = 100000;
+    CHECK(evaluate(queueing) == Verdict::SuspectedApplicationQueueing);
+    WindowStats confirmed_queueing = queueing;
+    confirmed_queueing.intervention_tested = true;
+    confirmed_queueing.reproduced = true;
+    CHECK(evaluate(confirmed_queueing) == Verdict::ConfirmedApplicationQueueing);
+    WindowStats queue_not_measured = queueing;
+    queue_not_measured.callback_wait_measured = false;
+    CHECK(evaluate(queue_not_measured) == Verdict::ObservedTailLatency);
+    PASS("gate: application queue backlog is suspected unless causally verified");
+
+    // 多因素同时存在：抢占 + IPC 下降 + 回调排队 → 只报 ObservedTailLatency，拒绝单因归因。
+    WindowStats multi = cache;
+    multi.preempt_switches = 2;
+    multi.callback_wait_measured = true;
+    multi.callback_queue_wait_ns = 100000;
+    const GateDecision md = evaluate_with_reason(multi);
+    CHECK(md.verdict == Verdict::ObservedTailLatency);
+    CHECK(std::string(md.reason).find("multiple candidate causes") != std::string::npos);
+    PASS("gate: multiple candidate causes refuse single-cause attribution");
 
     WindowStats quiet = ok;
     quiet.p9999_jitter_ns = 50000;
@@ -75,7 +123,7 @@ void test_gate() {
     CHECK(evaluate(few) == Verdict::InsufficientEvidence);
     WindowStats enough = ok;
     enough.samples = kMinSamplesForP9999;  // 29956
-    CHECK(evaluate(enough) == Verdict::ConfirmedSchedulerPreemption);
+    CHECK(evaluate(enough) == Verdict::SuspectedSchedulerPreemption);
     PASS("gate: kMinSamplesForP9999 boundary 29955/29956");
 
     WindowStats dropped = ok;
@@ -135,25 +183,26 @@ void test_provenance() {
     CHECK(std::string(fl.reason).find("jitter not measured") != std::string::npos);
     PASS("provenance: total frame latency cannot stand in for scheduling jitter");
 
-    // 旧逻辑会误判：零抢占 + IPC 正常 + 尾延迟超阈值 → 没有可归因原因，必须 InsufficientEvidence。
+    // 旧逻辑会误判：零抢占 + IPC 正常 + 尾延迟超阈值 → 只能算观察到尾延迟，不能指向某个原因。
     WindowStats unattributed = full;
     unattributed.preempt_switches = 0;
     unattributed.baseline_ipc = 4.0;
     unattributed.stressed_ipc = 4.0;
     const GateDecision un = evaluate_with_reason(unattributed);
-    CHECK(un.verdict == Verdict::InsufficientEvidence);
+    CHECK(un.verdict == Verdict::ObservedTailLatency);
+    CHECK(std::string(verdict_level(un.verdict)) == "Observed");
     CHECK(std::string(un.reason).find("neither preemption nor IPC drop") != std::string::npos);
     PASS("provenance: zero preemption + stable IPC is not attributed to preemption");
 
-    // 有抢占且 IPC 也显著下降（混杂）→ 不能硬归因到某一个原因。
+    // 有抢占且 IPC 也显著下降（混杂）→ 只到 Observed，不能选一个候选原因。
     WindowStats mixed = full;
     mixed.preempt_switches = 2;
     mixed.baseline_ipc = 4.0;
     mixed.stressed_ipc = 2.0;  // 掉到 50%
     const GateDecision mx = evaluate_with_reason(mixed);
-    CHECK(mx.verdict == Verdict::InsufficientEvidence);
+    CHECK(mx.verdict == Verdict::ObservedTailLatency);
     CHECK(std::string(mx.reason).find("mixed") != std::string::npos);
-    PASS("provenance: mixed preemption + IPC drop is insufficient");
+    PASS("provenance: mixed preemption + IPC drop stays an observed tail only");
 
     // 每个结论都要有可打印的原因（供 CLI 报告与排障）。
     WindowStats cache = full;
@@ -205,6 +254,21 @@ void test_histogram() {
     CHECK(small.count() == 4);
     CHECK(small.max() == 10);
     PASS("histogram: fixed capacity drops overflow");
+
+    DynamicHistogram dynamic;
+    for (std::uint64_t v = 1; v <= 70000; ++v) {
+        dynamic.record(v);
+    }
+    CHECK(dynamic.count() == 70000);
+    CHECK(dynamic.max() == 70000);
+    CHECK(dynamic.quantile(1.0) == 70000);
+    CHECK(dynamic.quantile(0.5) == 35000);
+    CHECK(dynamic.quantile(0.9999) == 69993);
+    dynamic.record(1);  // 排序缓存后继续写入，分位结果必须反映新样本
+    CHECK(dynamic.count() == 70001);
+    CHECK(dynamic.quantile(0.5) == 35000);
+    CHECK(dynamic.quantile(1.0) == 70000);
+    PASS("histogram: dynamic capacity retains >65536 samples");
 }
 
 void test_clock_fit() {
@@ -324,6 +388,18 @@ void test_dag() {
 
     CHECK(build_paths({}).empty());
     PASS("dag: empty input");
+
+    // 完整性与导出共用同一判定：重复 hop、倒序时间在 PathResult 里都必须是不完整。
+    std::vector<Event> sorted = make_frame(11, 1000, -1, -1);
+    sort_events(sorted);
+    std::vector<PathResult> ok_paths = build_paths_from_sorted(sorted);
+    CHECK(ok_paths.size() == 1 && ok_paths[0].complete && ok_paths[0].total_ns == 6000);
+    std::vector<Event> duplicate = make_frame(7, 1000, -1, -1);
+    duplicate.push_back(Event{9, 7, 42, 1, Hop::CamSof});
+    sort_events(duplicate);
+    std::vector<PathResult> bad_paths = build_paths_from_sorted(duplicate);
+    CHECK(bad_paths.size() == 1 && !bad_paths[0].complete);
+    PASS("dag: sorted input and PathResult.complete are the single completeness source");
 }
 
 void test_trace() {
@@ -372,6 +448,299 @@ void test_trace() {
     PASS("trace: empty writer still closes json");
 }
 
+bool parse_agent_text(const std::string& text, std::vector<AgentEvent>& out, std::string& err) {
+    std::istringstream in(text);
+    return parse_agent_ndjson(in, out, err);
+}
+
+std::string agent_line(const std::string& run, const std::string& step, const std::string& action,
+                       const std::string& obs, const char* phase, std::uint64_t ts, std::int64_t end = -1,
+                       std::int64_t pid = -1, std::int64_t cpu = -1) {
+    std::string l = "{\"run_id\":\"" + run + "\",\"step_id\":\"" + step + "\",\"action_id\":\"" + action +
+                    "\",\"observation_id\":\"" + obs + "\",\"phase\":\"" + phase + "\",\"ts_ns\":" +
+                    std::to_string(ts);
+    if (end >= 0) l += ",\"end_ns\":" + std::to_string(end);
+    if (pid >= 0) l += ",\"pid\":" + std::to_string(pid);
+    if (cpu >= 0) l += ",\"cpu\":" + std::to_string(cpu);
+    l += "}";
+    return l;
+}
+
+void test_agent_trace() {
+    // 1. 完整链：输入行乱序，按 run/step + 规范 phase 顺序配对，elapsed 取自真实边界。
+    const std::string chain = agent_line("r1", "s1", "a1", "o1", "execute", 400, 700, 42, 3) + "\n" +
+                              agent_line("r1", "s1", "a1", "o1", "plan", 100, 200, 42, 3) + "\n" +
+                              agent_line("r1", "s1", "a1", "o1", "verify", 900, 1000, 42, 3) + "\n" +
+                              agent_line("r1", "s1", "a1", "o1", "validate", 200, 250, 42, 3) + "\n" +
+                              agent_line("r1", "s1", "a1", "o1", "observe", 700, 900, 42, 3) + "\n" +
+                              agent_line("r1", "s1", "a1", "o1", "dispatch", 250, 400, 42, 3) + "\n";
+    {
+        std::vector<AgentEvent> events;
+        std::string err;
+        CHECK(parse_agent_text(chain, events, err));
+        CHECK(events.size() == 6);
+        std::vector<AgentRunTrace> runs;
+        CHECK(build_agent_timeline(events, runs, err));
+        CHECK(runs.size() == 1);
+        CHECK(runs[0].run_id == "r1");
+        CHECK(runs[0].steps.size() == 1);
+        const AgentStepTrace& step = runs[0].steps[0];
+        CHECK(step.present_count == kAgentPhaseCount);
+        for (std::size_t p = 0; p < kAgentPhaseCount; ++p) {
+            CHECK(step.phases[p].present);
+        }
+        CHECK(step.phases[static_cast<std::size_t>(AgentPhase::Execute)].ts_ns == 400);
+        CHECK(step.phases[static_cast<std::size_t>(AgentPhase::Execute)].end_ns == 700);
+        CHECK(step.phases[static_cast<std::size_t>(AgentPhase::Execute)].has_pid);
+        CHECK(step.phases[static_cast<std::size_t>(AgentPhase::Execute)].pid == 42);
+        CHECK(step.phases[static_cast<std::size_t>(AgentPhase::Execute)].has_cpu);
+        CHECK(step.phases[static_cast<std::size_t>(AgentPhase::Execute)].cpu == 3);
+        CHECK(step.has_elapsed);
+        CHECK(step.elapsed_ns == 900);
+        CHECK(runs[0].has_elapsed);
+        CHECK(runs[0].elapsed_ns == 900);
+        const std::string report = format_agent_report(runs, "inline", events.size());
+        CHECK(report.find("present : plan,validate,dispatch,execute,observe,verify") != std::string::npos);
+        CHECK(report.find("missing : none") != std::string::npos);
+        CHECK(report.find("elapsed_ns: 900 (observed boundary span)") != std::string::npos);
+    }
+    PASS("agent: full chain from shuffled NDJSON lines (parse + pair + elapsed)");
+
+    // 2. 缺阶段：只列 present/missing，不补 0、不伪造时长；缺失阶段不参与 elapsed。
+    const std::string partial =
+        agent_line("r1", "s1", "a1", "o1", "plan", 1000, 2000, 9, 1) + "\n" +
+        agent_line("r1", "s1", "a1", "o1", "observe", 5000, 6000) + "\n" +
+        agent_line("r2", "s1", "a2", "o2", "plan", 7000) + "\n" +
+        agent_line("r2", "s1", "a2", "o2", "validate", 8000) + "\n";
+    {
+        std::vector<AgentEvent> events;
+        std::string err;
+        CHECK(parse_agent_text(partial, events, err));
+        std::vector<AgentRunTrace> runs;
+        CHECK(build_agent_timeline(events, runs, err));
+        CHECK(runs.size() == 2);
+        const AgentStepTrace& s1 = runs[0].steps[0];
+        CHECK(s1.present_count == 2);
+        CHECK(s1.phases[static_cast<std::size_t>(AgentPhase::Plan)].present);
+        CHECK(!s1.phases[static_cast<std::size_t>(AgentPhase::Validate)].present);
+        CHECK(!s1.phases[static_cast<std::size_t>(AgentPhase::Dispatch)].present);
+        CHECK(!s1.phases[static_cast<std::size_t>(AgentPhase::Execute)].present);
+        CHECK(s1.phases[static_cast<std::size_t>(AgentPhase::Observe)].present);
+        CHECK(!s1.phases[static_cast<std::size_t>(AgentPhase::Verify)].present);
+        CHECK(s1.has_elapsed);
+        CHECK(s1.elapsed_ns == 5000);  // max(end_ns)=6000 - min(ts_ns)=1000
+        CHECK(s1.phases[static_cast<std::size_t>(AgentPhase::Observe)].has_pid == false);  // 缺省不当实测 0
+        const AgentStepTrace& s2 = runs[1].steps[0];
+        CHECK(s2.present_count == 2);
+        CHECK(!s2.has_elapsed);
+        const std::string report = format_agent_report(runs, "inline", events.size());
+        CHECK(report.find("present : plan,observe") != std::string::npos);
+        CHECK(report.find("missing : validate,dispatch,execute,verify") != std::string::npos);
+        CHECK(report.find("missing : dispatch,execute,observe,verify") != std::string::npos);
+        const std::string r1_part = report.substr(0, report.find("run r2"));
+        CHECK(r1_part.find("phase   : validate") == std::string::npos);  // 缺失阶段没有伪造 phase 行
+        CHECK(report.find("phase   : observe ts_ns=5000 end_ns=6000 dur_ns=1000") != std::string::npos);
+    }
+    PASS("agent: missing phases are explicit and never zero-filled");
+
+    // 3. 缺 end_ns：该阶段 present 但 dur=unknown；没有任何 end 边界时整步 elapsed=unknown。
+    {
+        const std::string boundary_only =
+            agent_line("r", "s", "a", "o", "plan", 100) + "\n" +
+            agent_line("r", "s", "a", "o", "validate", 200, 350) + "\n";
+        std::vector<AgentEvent> events;
+        std::string err;
+        CHECK(parse_agent_text(boundary_only, events, err));
+        std::vector<AgentRunTrace> runs;
+        CHECK(build_agent_timeline(events, runs, err));
+        const AgentStepTrace& step = runs[0].steps[0];
+        CHECK(step.present_count == 2);
+        CHECK(!step.phases[static_cast<std::size_t>(AgentPhase::Plan)].has_end);
+        CHECK(step.phases[static_cast<std::size_t>(AgentPhase::Validate)].has_end);
+        CHECK(step.has_elapsed);
+        CHECK(step.elapsed_ns == 250);  // 350 - 100：只由存在的边界计算
+        const std::string report = format_agent_report(runs, "inline", events.size());
+        CHECK(report.find("phase   : plan ts_ns=100 end_ns=unknown dur_ns=unknown") != std::string::npos);
+        CHECK(report.find("phase   : validate ts_ns=200 end_ns=350 dur_ns=150") != std::string::npos);
+        CHECK(report.find("elapsed_ns: 250 (observed boundary span)") != std::string::npos);
+
+        std::vector<AgentRunTrace> start_only;
+        std::string err2;
+        CHECK(parse_agent_text(partial, events, err2));
+        CHECK(build_agent_timeline(events, start_only, err2));
+        CHECK(!start_only[1].steps[0].has_elapsed);
+        CHECK(!start_only[1].has_elapsed);
+        const std::string r2 = format_agent_report(start_only, "inline", events.size());
+        CHECK(r2.find("elapsed_ns: unknown (no end boundary observed)") != std::string::npos);
+
+        // 同一时间戳边界（零时长但真实存在）允许；不得与「缺失」混为一谈。
+        const std::string equal_ts =
+            agent_line("r", "s", "a", "o", "plan", 100, 100) + "\n" +
+            agent_line("r", "s", "a", "o", "validate", 100, 150) + "\n";
+        CHECK(parse_agent_text(equal_ts, events, err2));
+        CHECK(build_agent_timeline(events, start_only, err2));
+        CHECK(start_only[0].steps[0].has_elapsed);
+        CHECK(start_only[0].steps[0].elapsed_ns == 50);
+    }
+    PASS("agent: end boundary missing keeps duration/elapsed unknown");
+
+    // 4. 重复同阶段 / 关联 id 冲突 → fail-closed。
+    {
+        std::vector<AgentEvent> events;
+        std::vector<AgentRunTrace> runs;
+        std::string err;
+        const std::string dup = agent_line("r", "s", "a", "o", "plan", 100, 200) + "\n" +
+                                agent_line("r", "s", "a", "o", "plan", 300, 400) + "\n";
+        CHECK(parse_agent_text(dup, events, err));
+        CHECK(!build_agent_timeline(events, runs, err));
+        CHECK(err.find("duplicate phase 'plan'") != std::string::npos);
+        const std::string identical_dup = agent_line("r", "s", "a", "o", "plan", 100, 200) + "\n" +
+                                          agent_line("r", "s", "a", "o", "plan", 100, 200) + "\n";
+        CHECK(parse_agent_text(identical_dup, events, err));
+        CHECK(!build_agent_timeline(events, runs, err));
+        CHECK(err.find("duplicate phase 'plan'") != std::string::npos);
+        const std::string action_conflict = agent_line("r", "s", "a1", "o", "plan", 100, 200) + "\n" +
+                                            agent_line("r", "s", "a2", "o", "validate", 200, 300) + "\n";
+        CHECK(parse_agent_text(action_conflict, events, err));
+        CHECK(!build_agent_timeline(events, runs, err));
+        CHECK(err.find("correlation conflict") != std::string::npos);
+        CHECK(err.find("action_id") != std::string::npos);
+        const std::string obs_conflict = agent_line("r", "s", "a", "o1", "plan", 100, 200) + "\n" +
+                                         agent_line("r", "s", "a", "o2", "validate", 200, 300) + "\n";
+        CHECK(parse_agent_text(obs_conflict, events, err));
+        CHECK(!build_agent_timeline(events, runs, err));
+        CHECK(err.find("correlation conflict") != std::string::npos);
+        CHECK(err.find("observation_id") != std::string::npos);
+        // 不同 step 的同名 phase 不是重复。
+        const std::string two_steps = agent_line("r", "s1", "a1", "o1", "plan", 100, 200) + "\n" +
+                                      agent_line("r", "s2", "a2", "o2", "plan", 100, 200) + "\n";
+        CHECK(parse_agent_text(two_steps, events, err));
+        CHECK(build_agent_timeline(events, runs, err));
+        CHECK(runs.size() == 1 && runs[0].steps.size() == 2);
+    }
+    PASS("agent: duplicate phase and correlation conflicts fail closed");
+
+    // 5. 时间倒序 / 重叠 / end_ns < ts_ns → fail-closed。
+    {
+        std::vector<AgentEvent> events;
+        std::vector<AgentRunTrace> runs;
+        std::string err;
+        const std::string end_before_start =
+            "{\"run_id\":\"r\",\"step_id\":\"s\",\"action_id\":\"a\",\"observation_id\":\"o\","
+            "\"phase\":\"plan\",\"ts_ns\":200,\"end_ns\":100}\n";
+        CHECK(!parse_agent_text(end_before_start, events, err));
+        CHECK(err.find("end_ns < ts_ns") != std::string::npos);
+        const std::string start_reversal =
+            agent_line("r", "s", "a", "o", "dispatch", 300, 400) + "\n" +
+            agent_line("r", "s", "a", "o", "execute", 250, 280) + "\n";
+        CHECK(parse_agent_text(start_reversal, events, err));
+        CHECK(!build_agent_timeline(events, runs, err));
+        CHECK(err.find("time reversal") != std::string::npos);
+        CHECK(err.find("dispatch") != std::string::npos);
+        const std::string overlap =
+            agent_line("r", "s", "a", "o", "dispatch", 300, 400) + "\n" +
+            agent_line("r", "s", "a", "o", "execute", 390, 450) + "\n";
+        CHECK(parse_agent_text(overlap, events, err));
+        CHECK(!build_agent_timeline(events, runs, err));
+        CHECK(err.find("time reversal/overlap") != std::string::npos);
+        // 手工构造的事件（绕过 parser）同样在配对阶段被拒绝。
+        AgentEvent a;
+        a.run_id = "r"; a.step_id = "s"; a.action_id = "a"; a.observation_id = "o";
+        a.phase = AgentPhase::Plan; a.ts_ns = 200; a.has_end = true; a.end_ns = 100; a.line_no = 5;
+        CHECK(!build_agent_timeline({a}, runs, err));
+        CHECK(err.find("end_ns < ts_ns") != std::string::npos);
+    }
+    PASS("agent: time reversal, overlap and end-before-start fail closed");
+
+    // 6. 畸形行 / 缺失或非法关联 id / NaN / 未知字段 → 全部失败并给出原因。
+    {
+        const std::vector<std::string> bad_lines = {
+            R"({"step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":1})",
+            R"({"run_id":"","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":1})",
+            R"({"run_id":"r","step_id":"","action_id":"a","observation_id":"o","phase":"plan","ts_ns":1})",
+            R"({"run_id":"r","step_id":"s","action_id":"","observation_id":"o","phase":"plan","ts_ns":1})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan"})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","phase":"plan","ts_ns":1})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","ts_ns":1})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"think","ts_ns":1})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":"1"})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":1.5})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":1e3})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":NaN})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":-5})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":18446744073709551616})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":1,"extra":2})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":1,"ts_ns":2})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":1} trailing)",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":1)",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":1,"pid":-1})",
+            R"({"run_id":"r","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":1,"cpu":2147483648})",
+            R"({"run_id":"r\u000a1","step_id":"s","action_id":"a","observation_id":"o","phase":"plan","ts_ns":1})",
+            R"(["not","an","object"])",
+            R"({})",
+        };
+        for (const std::string& line : bad_lines) {
+            std::vector<AgentEvent> events;
+            std::string err;
+            CHECK(!parse_agent_text(line + "\n", events, err));
+            CHECK(!err.empty());
+            CHECK(err.find("line 1") != std::string::npos);
+            CHECK(events.empty());
+        }
+        for (const std::string& blank : {std::string(""), std::string("\n\n  \n"), std::string("\r\n")}) {
+            std::vector<AgentEvent> events;
+            std::string err;
+            CHECK(!parse_agent_text(blank, events, err));
+            CHECK(err.find("no agent events") != std::string::npos);
+        }
+        // 合法转义与 CRLF 可解析。
+        std::vector<AgentEvent> events;
+        std::string err;
+        const std::string escaped =
+            R"({"run_id":"r\"1","step_id":"s\\1","action_id":"a1","observation_id":"o1","phase":"plan","ts_ns":1})" "\r\n";
+        CHECK(parse_agent_text(escaped, events, err));
+        CHECK(events.size() == 1 && events[0].run_id == "r\"1" && events[0].step_id == "s\\1");
+    }
+    PASS("agent: malformed NDJSON and missing/unknown correlation ids fail closed");
+
+    // 7. Perfetto 导出：完整边界→X 切片，只有起点→i 瞬时，缺阶段→agent_step_incomplete 标注；
+    //    不输出因果 flow（ph=s/f）；args 携带统一关联 id。
+    {
+        const std::string mixed =
+            agent_line("r1", "s1", "a1", "o1", "plan", 1000000, 2000000, 42, 3) + "\n" +
+            agent_line("r1", "s1", "a1", "o1", "validate", 2000000, 2500000) + "\n" +
+            agent_line("r1", "s1", "a1", "o1", "execute", 3000000) + "\n" +
+            agent_line("r2", "s1", "a2", "o2", "plan", 4000000) + "\n";
+        std::vector<AgentEvent> events;
+        std::string err;
+        CHECK(parse_agent_text(mixed, events, err));
+        std::vector<AgentRunTrace> runs;
+        CHECK(build_agent_timeline(events, runs, err));
+        const std::string json = agent_trace_to_perfetto(runs);
+        CHECK(json.rfind("{\"traceEvents\":[", 0) == 0);
+        CHECK(json.size() > 2 && json.compare(json.size() - 2, 2, "]}") == 0);
+        CHECK(json.find('\n') == std::string::npos);
+        CHECK(json.find("NaN") == std::string::npos);
+        CHECK(json.find("\"name\":\"process_name\",\"ph\":\"M\"") != std::string::npos);
+        CHECK(json.find("\"name\":\"thread_name\",\"ph\":\"M\"") != std::string::npos);
+        CHECK(json.find("\"name\":\"plan\",\"ph\":\"X\",\"ts\":1000,\"dur\":1000,\"pid\":1,\"tid\":1") !=
+              std::string::npos);
+        CHECK(json.find("\"name\":\"validate\",\"ph\":\"X\",\"ts\":2000,\"dur\":500") != std::string::npos);
+        CHECK(json.find("\"ph\":\"s\"") == std::string::npos);
+        CHECK(json.find("\"ph\":\"f\"") == std::string::npos);
+        CHECK(json.find("\"cat\":\"causal\"") == std::string::npos);
+        CHECK(json.find("phase_start_only") != std::string::npos);
+        CHECK(json.find("\"end_ns\":\"missing\",\"duration_ns\":\"unknown\"") != std::string::npos);
+        CHECK(json.find("\"source_pid\":\"missing\"") != std::string::npos);
+        CHECK(json.find("agent_step_incomplete") != std::string::npos);
+        CHECK(json.find("\"missing_phases\":\"validate,dispatch,execute,observe,verify\"") != std::string::npos);
+        CHECK(json.find("\"action_id\":\"a1\",\"observation_id\":\"o1\",\"phase\":\"plan\"") != std::string::npos);
+        CHECK(json.find("\"duration_ns\":1000000") != std::string::npos);
+        CHECK(json.find("\"name\":\"run r1\"") != std::string::npos);
+    }
+    PASS("agent: Perfetto export uses slices/instants/metadata with no causal flows");
+}
+
 }  // namespace
 
 int main() {
@@ -383,6 +752,7 @@ int main() {
     test_clock_fit();
     test_dag();
     test_trace();
+    test_agent_trace();
     std::printf("ALL PASS (%d checks)\n", g_pass);
     return 0;
 }
