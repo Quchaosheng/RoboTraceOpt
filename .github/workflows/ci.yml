@@ -91,7 +91,7 @@ jobs:
       - name: Linux 采集器编译（PMU + eBPF CO-RE；CI 不加载/不采集）
         run: |
           sudo apt-get update
-          sudo apt-get install -y bpftool libbpf-dev libelf-dev zlib1g-dev
+          sudo apt-get install -y linux-tools-common libbpf-dev libelf-dev zlib1g-dev
           make -C tools
           ./build/perf_collector --help
           if [ -r /sys/kernel/btf/vmlinux ]; then
