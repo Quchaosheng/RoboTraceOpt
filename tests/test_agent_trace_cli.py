@@ -232,7 +232,12 @@ class AgentTraceCliTest(unittest.TestCase):
             self.assertEqual(len(flows), 12)
             self.assertTrue(all(e["id"] == 7 for e in flows))
             latency = {e["args"]["frame_latency_us"] for e in events if e.get("name") == "frame_latency_us"}
-            self.assertEqual(latency, {0.6, 0.0})  # 不完整帧无有效延迟，写 0 而不是首尾跨度
+            self.assertEqual(latency, {0.6})
+            # 不完整帧不以 0 时长冒充延迟样本：只有一个完整帧的计数器。
+            self.assertEqual(
+                sum(1 for e in events if e.get("name") == "frame_latency_us"),
+                1,
+            )
 
             # 导出路径不可写：退出码非零且 stderr 说明原因。
             dir_as_trace = Path(tmp) / "a_directory"
@@ -271,6 +276,29 @@ class AgentTraceCliTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 64, f"{args}: rc={proc.returncode} stderr={proc.stderr}")
             self.assertEqual(proc.stdout, "", args)
             self.assertIn(needle, proc.stderr, args)
+
+    def test_numeric_counts_are_strictly_validated(self) -> None:
+        cases = [
+            ["--synthetic", "--frames", "abc"],
+            ["--synthetic", "--frames", "-1"],
+            ["--synthetic", "--frames", "+10"],
+            ["--synthetic", "--frames", ""],
+            ["--synthetic", "--frames", "10x"],
+            ["--synthetic", "--frames", "1.5"],
+            ["--synthetic", "--frames", "999999999999999999999999999999999999999"],
+            ["--synthetic", "--trace-frames", "abc"],
+            ["--synthetic", "--trace-frames", "-1"],
+            ["--synthetic", "--trace-frames", "999999999999999999999999999999999999999"],
+        ]
+        for args in cases:
+            proc = run_cli(*args)
+            self.assertEqual(proc.returncode, 64, f"{args}: rc={proc.returncode} stderr={proc.stderr}")
+            self.assertIn("requires a non-negative decimal integer", proc.stderr, args)
+            self.assertNotIn("verdict", proc.stdout, args)
+
+        # 0 仍是合法计数（由既有语义决定是否回退默认值），不能在参数层被拒。
+        zero = run_cli("--synthetic", "--frames", "0")
+        self.assertNotEqual(zero.returncode, 64, zero.stderr)
 
     def test_agent_malformed_and_conflicting_inputs_fail_nonzero(self) -> None:
         cases = [

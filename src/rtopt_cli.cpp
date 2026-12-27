@@ -1,9 +1,11 @@
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +37,22 @@ struct Args {
     std::size_t frames{31000};       // 默认足够撑起 1-1e-4 分位的置信门禁
     std::size_t trace_frames{200};   // 轨迹只截前 200 帧，避免几十 MB 的 JSON
 };
+
+// 严格解析非负十进制计数：拒绝空串、符号、小数、尾随垃圾和 size_t 溢出。
+// strtoull 单独使用会把 "abc" 解析成 0、把 "-1" 回绕成 SIZE_MAX，违反 exit 64 参数错误契约。
+bool parse_count(const char* text, std::size_t& out) {
+    if (text == nullptr || *text == '\0') return false;
+    for (const char* p = text; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(text, &end, 10);
+    if (errno == ERANGE || end == text || end == nullptr || *end != '\0') return false;
+    if (value > static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max())) return false;
+    out = static_cast<std::size_t>(value);
+    return true;
+}
 
 void usage(std::FILE* out = stderr) {
     std::fprintf(out,
@@ -126,8 +144,9 @@ bool load_csv(const char* path, std::vector<Event>& out) {
 }
 
 // 切片按事件粒度；完整性与连线只看 PathResult.complete（与统计报告同一判定）。
-// 不完整帧：计数器写不完整帧自身的时间范围，不在相邻跳之间画 flow；完整帧时长取 total_ns。
-// max_frames 只截取前若干帧：轨迹是给人看的窗口，统计走全量。
+// 只有完整帧才写 frame_latency_us 计数器（完整帧时长取 total_ns）；不完整帧的跨度不是
+// 有效延迟，只打一个 incomplete_frame 瞬时标注，不以 0 时长冒充延迟样本。
+// 不完整帧不在相邻跳之间画 flow。max_frames 只截取前若干帧：轨迹是给人看的窗口，统计走全量。
 bool write_trace(const char* path, const std::vector<Event>& events, const std::vector<PathResult>& paths,
                  std::size_t max_frames) {
     robotrace::TraceWriter w;
@@ -141,11 +160,12 @@ bool write_trace(const char* path, const std::vector<Event>& events, const std::
             ++j;
         }
         const bool complete = paths[frame_index].complete;
-        // 每帧一条计数器；只有完整帧才写帧总延迟（不完整帧的跨度不是有效延迟）。
+        // 每帧一条计数器或标注；只有完整帧才写帧总延迟（不完整帧的跨度不是有效延迟）。
         if (j > i) {
-            w.counter("frame_latency_us", events[i].ts_ns / 1000,
-                      static_cast<double>(paths[frame_index].total_ns) / 1000.0, 0);
-            if (!complete) {
+            if (complete) {
+                w.counter("frame_latency_us", events[i].ts_ns / 1000,
+                          static_cast<double>(paths[frame_index].total_ns) / 1000.0, 0);
+            } else {
                 w.instant("incomplete_frame", events[i].ts_ns / 1000, 0);
             }
         }
@@ -197,10 +217,20 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--synthetic") == 0) {
             args.synthetic = true;
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            args.frames = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
+            if (!parse_count(argv[++i], args.frames)) {
+                std::fprintf(stderr,
+                             "rtopt_cli: --frames requires a non-negative decimal integer within size_t "
+                             "(no signs, suffix or overflow)\n");
+                return 64;
+            }
             args.frames_given = true;
         } else if (std::strcmp(argv[i], "--trace-frames") == 0 && i + 1 < argc) {
-            args.trace_frames = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
+            if (!parse_count(argv[++i], args.trace_frames)) {
+                std::fprintf(stderr,
+                             "rtopt_cli: --trace-frames requires a non-negative decimal integer within size_t "
+                             "(no signs, suffix or overflow)\n");
+                return 64;
+            }
             args.trace_frames_given = true;
         } else if (std::strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
             args.profile = argv[++i];

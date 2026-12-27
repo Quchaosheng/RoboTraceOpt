@@ -42,6 +42,7 @@ WindowStats fully_measured() {
     w.clock_skew_measured = true;
     w.preempt_measured = true;
     w.ipc_measured = true;
+    w.callback_wait_measured = true;  // 竞争候选（应用排队）已采集，排除它之后再允许单因 Confirmed
     return w;
 }
 
@@ -85,7 +86,19 @@ void test_gate() {
     CHECK(std::string(verdict_level(Verdict::ObservedTailLatency)) == "Observed");
     CHECK(std::string(verdict_level(Verdict::SuspectedCacheContention)) == "Suspected");
     CHECK(std::string(verdict_level(Verdict::ConfirmedCacheContention)) == "Confirmed");
-    PASS("gate: Confirmed requires both controlled intervention and replication");
+
+    // 竞争候选（回调排队）未采集时，即使干预 + 重复都做了，也不能排除它后宣称单因 Confirmed。
+    WindowStats confirmed_preempt_without_queue = confirmed_preempt;
+    confirmed_preempt_without_queue.callback_wait_measured = false;
+    const GateDecision unmeasured_preempt = evaluate_with_reason(confirmed_preempt_without_queue);
+    CHECK(unmeasured_preempt.verdict == Verdict::SuspectedSchedulerPreemption);
+    CHECK(std::string(unmeasured_preempt.reason).find("callback queue wait was not measured") != std::string::npos);
+    WindowStats confirmed_cache_without_queue = confirmed_cache;
+    confirmed_cache_without_queue.callback_wait_measured = false;
+    const GateDecision unmeasured_cache = evaluate_with_reason(confirmed_cache_without_queue);
+    CHECK(unmeasured_cache.verdict == Verdict::SuspectedCacheContention);
+    CHECK(std::string(unmeasured_cache.reason).find("callback queue wait was not measured") != std::string::npos);
+    PASS("gate: Confirmed requires both controlled intervention/replication AND measured competing queue");
 
     // 应用层回调排队：测得 queue wait > 50us 且抢占/IPC 无异常 → SuspectedApplicationQueueing；
     // 只有受控干预 + 重复实验才允许升级 Confirmed；未采集排队等待时不能把排队当候选。

@@ -175,8 +175,11 @@ usage: rtopt_cli --synthetic [--frames N] [--trace out.json] [--trace-frames N]
 - 有缺失阶段的 step → 在首个真实观测边界处放一个 `agent_step_incomplete` 瞬时标注，
   `args.missing_phases` 列出缺失阶段，`status:"missing"`。它只是「该 step 不完整」的注释，
   不表示缺失阶段发生在该时刻，也不是测量值。
-- 每个切片/瞬时事件的 `args` 都带 `run_id`、`step_id`、`action_id`、`observation_id`、`phase`
-  （标注事件为缺失列表）、`status`、`start_ns`、`end_ns`、`duration_ns`。
+- 每个阶段切片/瞬时事件（`phase_start_only`）的 `args` 都带 `run_id`、`step_id`、`action_id`、
+  `observation_id`、`phase`、`status`、`start_ns`、`end_ns`、`duration_ns`。
+- `agent_step_incomplete` 标注的 `args` 只带 `run_id`、`step_id`、`action_id`、`observation_id`、
+  `status:"missing"`、`missing_phases`（缺失阶段列表）；它没有 `phase`/`start_ns`/`end_ns`/`duration_ns`，
+  因为它不是某个阶段的测量值。
 - **不输出 `ph=s` / `ph=f` 因果 flow，不写 `"cat":"causal"`，不输出计数器**；时间线顺序只表示
   观测到的边界先后，不代表因果边。
 - 纳秒 → 微秒只影响 Perfetto 显示取整；报告与 args 里的 `*_ns` 保留纳秒原值。
@@ -184,8 +187,8 @@ usage: rtopt_cli --synthetic [--frames N] [--trace out.json] [--trace-frames N]
 ## 8. 测试与验证（2026-12-17，macOS arm64 本机）
 
 ```bash
-./build.sh                                # 零告警；ALL PASS (39 checks)
-python3 tests/test_agent_trace_cli.py     # 9 个 CLI 端到端用例
+./build.sh                                # 零告警；ALL PASS (40 checks)
+python3 tests/test_agent_trace_cli.py     # 11 个 CLI 端到端用例
 ./build/rtopt_cli --agent-events tests/fixtures/agent_trace.ndjson --trace /tmp/agent_trace.json
 python3 -c "import json; d=json.load(open('/tmp/agent_trace.json')); print(len(d['traceEvents']))"
 python3 tools/diagnosis_matrix.py         # 旧门禁自检 9/9，语义未变

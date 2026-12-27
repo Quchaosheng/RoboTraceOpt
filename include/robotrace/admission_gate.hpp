@@ -82,7 +82,7 @@ struct WindowStats {
     bool clock_skew_measured{false};  // max_clock_skew_ns 已采集
     bool preempt_measured{false};     // preempt_switches 已采集
     bool ipc_measured{false};         // baseline_ipc / stressed_ipc 已采集
-    bool callback_wait_measured{false};  // callback_queue_wait_ns 已采集；未采集时不把排队作为候选原因
+    bool callback_wait_measured{false};  // callback_queue_wait_ns 已采集；未采集时不能把排队当候选，也不能排除它后确认其它单因
 
     // 因果确认所需的实验证据，默认未做。即使 IPC/抢占信号支持某个候选原因，
     // 只要没有受控干预或独立重复，最多只能到 Suspected*，不能升级为 Confirmed*。
@@ -127,9 +127,10 @@ inline constexpr std::uint64_t kCallbackQueueWaitThresholdNs = 50000;
 //   2. 来源不完整（jitter / drops / skew / preempt / ipc 任一项未测）→ InsufficientEvidence；
 //   3. 已测尾抖动 <= 50us → RefutedNominal（尾延迟在 nominal 阈值内）；
 //   4. 已测抢占>0 且 IPC 未显著下降 → SuspectedSchedulerPreemption；若同时有受控干预 +
-//      重复实验（intervention_tested && reproduced）→ ConfirmedSchedulerPreemption；
+//      重复实验（intervention_tested && reproduced）且已测回调排队（callback_wait_measured）
+//      → ConfirmedSchedulerPreemption；
 //   5. 已测零抢占且 IPC 显著下降（< 基线 65%）→ SuspectedCacheContention；同样验证后 →
-//      ConfirmedCacheContention；
+//      ConfirmedCacheContention（同样要求 callback_wait_measured，避免在未测排队时宣称单因）；
 //   6. 已测回调排队等待 > 50us → SuspectedApplicationQueueing；同样验证后 →
 //      ConfirmedApplicationQueueing（需要回调等待已采集：callback_wait_measured）；
 //   7. 抢占>0 且 IPC 同时显著下降（混杂）、回调排队与其他候选同时存在（多因素），
@@ -186,9 +187,14 @@ inline GateDecision evaluate_with_reason(const WindowStats& w, std::uint64_t min
                     "multiple candidate causes: preemption > 0 with IPC not dropped, and callback queue wait > 50us; "
                     "single-cause attribution refused"};
         }
-        if (causal_verified) {
+        if (causal_verified && w.callback_wait_measured) {
             return {Verdict::ConfirmedSchedulerPreemption,
                     "preemption > 0 with IPC not dropped; supported by controlled intervention and replication"};
+        }
+        if (causal_verified) {
+            return {Verdict::SuspectedSchedulerPreemption,
+                    "preemption > 0 with IPC not dropped; controlled intervention and replication recorded, but "
+                    "callback queue wait was not measured, so application queueing cannot be excluded"};
         }
         return {Verdict::SuspectedSchedulerPreemption,
                 "preemption > 0 with IPC not dropped; candidate cause, not confirmed (controlled intervention and replication required)"};
@@ -199,9 +205,14 @@ inline GateDecision evaluate_with_reason(const WindowStats& w, std::uint64_t min
                     "multiple candidate causes: zero preemption with IPC dropped below 65% of baseline, and "
                     "callback queue wait > 50us; single-cause attribution refused"};
         }
-        if (causal_verified) {
+        if (causal_verified && w.callback_wait_measured) {
             return {Verdict::ConfirmedCacheContention,
                     "zero preemption with IPC dropped below 65% of baseline; supported by controlled intervention and replication"};
+        }
+        if (causal_verified) {
+            return {Verdict::SuspectedCacheContention,
+                    "zero preemption with IPC dropped below 65% of baseline; controlled intervention and replication "
+                    "recorded, but callback queue wait was not measured, so application queueing cannot be excluded"};
         }
         return {Verdict::SuspectedCacheContention,
                 "zero preemption with IPC dropped below 65% of baseline; candidate cause, not confirmed (controlled intervention and replication required)"};

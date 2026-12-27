@@ -135,4 +135,4 @@ GPU 硬件时钟和 `CLOCK_MONOTONIC_RAW` 是两个晶振：斜率差 1e-6 在 1
   脚本不自动 `sudo`、不伪造失败；非 root 或 dry-run 如实记 SKIP。完整步骤/失败表/红线见 `board/BOARD-RUNBOOK.md`。
 - **口径**：只有真实采集到的数值才能把来源标记置 true；CSV/占位/整帧延迟只能得到 `InsufficientEvidence`。
   `chaos_bench` 在无 root 时应读作 `policy=none`/`SCHED_OTHER` 降级路径，不是优先级 A/B。
-- **测试与数字**：39 项 / 9 组（前 31 项覆盖三层证据等级 + 应用排队候选/多因拒判；7 项 Agent 阶段时间线断言；1 项动态直方图长样本断言），另有 `tests/test_agent_trace_cli.py` 9 个 CLI 端到端用例（含 Perfetto JSON `json.load`、显式输入/参数错误契约、fail-closed 输入）。合成 profile 退出码保持（cache/preempt/queue → `Suspected*`，mixed/skew 见 CLI 表）；`tools/diagnosis_matrix.py` 为合成注入自检 9/9，不是真实内核准确率；Agent 入口仅格式 fixture 验证，不是真实 agent 采集或因果归因；真实采集/Orin 数字未出前不写进结论或简历。
+- **测试与数字**：40 项 / 9 组（前 31 项覆盖三层证据等级 + 应用排队候选/多因拒判；7 项 Agent 阶段时间线断言；1 项动态直方图长样本断言；另有 1 项不完整帧不写延迟计数器的断言），另有 `tests/test_agent_trace_cli.py` 11 个 CLI 端到端用例（含 Perfetto JSON `json.load`、显式输入/参数错误契约、fail-closed 输入）。合成 profile 退出码保持（cache/preempt/queue → `Suspected*`，mixed/skew 见 CLI 表）；`tools/diagnosis_matrix.py` 为合成注入自检 9/9，不是真实内核准确率；Agent 入口仅格式 fixture 验证，不是真实 agent 采集或因果归因；真实采集/Orin 数字未出前不写进结论或简历。
