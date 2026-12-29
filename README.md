@@ -13,6 +13,12 @@ C++20 主路径零第三方依赖（不需要 cmake/网络，`build.sh` 一键�
 Linux 采集侧另有 `bpf/`（eBPF CO-RE，需 libbpf/bpftool）与 `tools/perf_collector.c`（PMU，需
 `perf_event_open` 权限）：无 root 时可以编译，但加载/打开会被内核拒绝——2026-12-14 的 Ubuntu 24.04
 实测记录、精确报错与边界见 [docs/LINUX-VERIFY-2026-12-14.md](docs/LINUX-VERIFY-2026-12-14.md)。
+无 root 时可用 `tools/linux_proc_collector.py` 只读 `/proc/<pid>/task/<tid>/{schedstat,status,stat}`
+与 `/proc/<pid>/stat` 获取真实 OS 调度证据（每线程运行/排队累计时间、时间片、上下文切换增量、
+utime/stime），导出 NDJSON 与 Perfetto 计数器 JSON；它只证明 OS 调度层，不是 GPU/DMA/CAN 证据，
+也不冒充 7 跳 trace。用法与边界见 [docs/LINUX-PROC-COLLECTOR.md](docs/LINUX-PROC-COLLECTOR.md)，
+2026-12-29 真实样本与复现命令见 [docs/evidence/README.md](docs/evidence/README.md)；eBPF/ftrace
+仍是需要 `CAP_BPF`/root 的增强源。
 
 ## 分层与组件（每层都能单独验证）
 
@@ -25,6 +31,7 @@ Linux 采集侧另有 `bpf/`（eBPF CO-RE，需 libbpf/bpftool）与 `tools/perf
 | Agent 阶段时间线（RUA/CUA 通用，新） | NDJSON 阶段边界 → 按 run/step 配对 + fail-closed 校验 → 报告 + Perfetto 兼容 JSON | `agent_trace.hpp` | `--agent-events` + `tests/test_agent_trace_cli.py`；**数据接口，不是真实采集器/自动归因** |
 | PMU 采集 | `perf_event_open` 读 cycles / instructions / LLC-miss → IPC | `tools/perf_collector.c` | **Linux 已编译**；实跑 `perf_event_open` → `EPERM`（`perf_event_paranoid=4`）；`make -C tools` |
 | 无 root 替代 | 用户态 7 跳探针：真实 `CLOCK_MONOTONIC` + 真实 socket 阻塞唤醒 | `tools/usertrace_probe.py` | 已跑 30k 帧；**不是内核采集**，不能作调度/PMU 归因 |
+| 无 root OS 调度采集 | 只读 `/proc` schedstat/status/stat → 每线程 NDJSON → Perfetto 计数器 JSON | `tools/linux_proc_collector.py` + `tools/proc_ndjson_to_perfetto.py` | `tests/test_linux_proc_collector.py`；真实 `det_rt_demo` 2.5 s 样本见 `docs/evidence/`；**OS 调度证据，非 GPU/DMA/7 跳** |
 
 ## 架构图
 
@@ -70,6 +77,8 @@ Linux 采集侧另有 `bpf/`（eBPF CO-RE，需 libbpf/bpftool）与 `tools/perf
 ./build/rtopt_cli --events in.csv --trace /tmp/trace.json   # CSV: ts_ns,frame_id,pid,cpu,hop
 ./build/rtopt_cli --agent-events tests/fixtures/agent_trace.ndjson --trace /tmp/agent_trace.json  # RUA 阶段部分时间线（数据接口）
 python3 tests/test_agent_trace_cli.py             # Agent 阶段 CLI 端到端自检（含 Perfetto JSON 解析）
+python3 tests/test_linux_proc_collector.py       # 无 root /proc 调度采集器 + Perfetto 转换自检
+python3 tools/linux_proc_collector.py --help     # /proc 调度证据适配器（非 GPU/DMA/7 跳）
 ./build/chaos_bench --seconds 1
 python3 tools/diagnosis_matrix.py             # 门禁诊断正确性矩阵自检（合成注入 + 缺源 CSV，非真实内核准确率）
 
@@ -170,6 +179,11 @@ IPC 下降不单独证明缓存争用，抢占存在也不证明它是该次尾�
 输出按 `(run_id, step_id)` 排序，逐步打印 `present` / `missing` 阶段与耗时，并写出 Perfetto 兼容 JSON
 （`ph=X` 切片、`phase_start_only` / `agent_step_incomplete` 瞬时标注、run/step 轨道元数据）。
 
+- **阶段耗时聚合（2026-12-29）**：报告末尾追加 `phase latency summary`（每阶段
+  `present/missing/samples/unknown_end_count` 与 nearest-rank `p50/p95/max` 毫秒）、`anomalous steps`
+  （缺阶段 step 列表）与 `slow steps top-N`（按 `step.elapsed_ns`，只排名有 `end_ns` 的 step；
+  `--top-n N` 默认 5，仅 `--agent-events` 可用）。缺 `end_ns` 计 `unknown_end_count` 不补 0，缺阶段
+  不进入分位；口径见 [docs/AGENT-TRACE.md](docs/AGENT-TRACE.md) §5.1。
 - **缺阶段不计 0**：`missing` 只列名字，不生成 phase 行；该 step 没有任何 `end_ns` 边界时
   `elapsed_ns` 为 `unknown`，有边界时也只是 `max(end_ns) − min(ts_ns)` 的**已观测边界跨度**。
 - **不伪造因果/测量**：不输出 `ph=s/f` 因果 flow、不写 `"cat":"causal"`、不构造 `WindowStats`、
@@ -213,7 +227,7 @@ CSV 只有时间戳：完整帧比例可以由 `complete / frames` 算出，但�
 | `./build.sh` + 测试 | **已验证（Linux 2026-12-14；macOS 2026-12-17 复跑）** | Ubuntu 24.04 / clang 18.1.3 零告警；2026-12-17 加入应用排队候选与多因拒判后 `ALL PASS (31 checks)`；加入 Agent 阶段测试与动态直方图后 `ALL PASS (40 checks)` / 9 组（macOS Apple clang 复跑） |
 | `rtopt_cli --synthetic` | **已验证（Linux）** | 未给 `--frames` 时 31000 帧 → 30380 complete / 620 incomplete（合成器每 50 帧丢一跳），`RefutedNominal`，退出码 0；各 profile 退出码与旧版一致（cache/preempt 现为 `Suspected*`） |
 | `rtopt_cli --trace` | **已验证（Linux）** | 截前 200 帧 → 297,364 字节 / 3992 个 `traceEvents`，`json.load` 通过 |
-| `rtopt_cli --agent-events`（RUA 数据接口） | **已验证（macOS 2026-12-17，格式 fixture；非真实采集）** | `tests/fixtures/agent_trace.ndjson`（11 行 / 2 run / 3 step）：完整链 `elapsed_ns=100000000`、缺阶段 `missing: validate,dispatch,verify`、只有起点边界 `elapsed_ns: unknown`；Perfetto JSON 18 个事件 `json.load` 通过（8 个 X + 5 个 i + 5 个 M，无因果 flow）；`tests/test_agent_trace_cli.py` 11/11；**不是真实 agent 测量或因果归因** |
+| `rtopt_cli --agent-events`（RUA 数据接口） | **已验证（macOS 2026-12-17；2026-12-29 Linux 复跑含阶段聚合；格式 fixture，非真实采集）** | `tests/fixtures/agent_trace.ndjson`（11 行 / 2 run / 3 step）：完整链 `elapsed_ns=100000000`、缺阶段 `missing: validate,dispatch,verify`、只有起点边界 `elapsed_ns: unknown`；报告末尾新增阶段耗时聚合、异常步列表与慢步 Top-N；Perfetto JSON 18 个事件 `json.load` 通过（8 个 X + 5 个 i + 5 个 M，无因果 flow）；`tests/test_agent_trace_cli.py` 13/13；**不是真实 agent 采集、测量或因果归因** |
 | 来源标记与缺值判定 | **已验证（Linux）** | 5 个来源默认未测；缺任一来源 → `InsufficientEvidence`；零抢占+IPC 正常 / 抢占+IPC 同降 → `ObservedTailLatency`；仅信号支持 → `Suspected*`；新增回调排队（`callback_wait_measured`）候选与多因拒绝单因；每结论带 `reason`；gate+provenance 断言覆盖三层证据等级、应用排队候选与多因拒判；`tools/diagnosis_matrix.py` 9/9 场景一致 |
 | `rtopt_cli --events` | **已验证（Linux）** | fixture（13 事件）→ 1 complete / 1 incomplete（`complete_ratio: 50.000%`），退出码 2；30k 帧用户态探针 CSV → 30,000 complete（`100.000%`），`InsufficientEvidence`（`reason: jitter not measured`），退出码 2；不再用占位值归因 |
 | `chaos_bench` | **已验证（Linux，降级路径）** | 见下：`policy=none`（`SCHED_FIFO`/`nice -10` 均被拒），两组都在 `SCHED_OTHER`，不是优先级 A/B |
@@ -221,6 +235,7 @@ CSV 只有时间戳：完整帧比例可以由 `complete / frames` 算出，但�
 | `tools/perf_collector` | **已编译；PMU 被权限阻塞** | gcc 13 / clang 18 `-Werror` 零告警；实跑 `perf_event_open` → `Permission denied (errno=13)`，退出码 1 |
 | ftrace / perf 真实短链 | **被权限阻塞** | `/sys/kernel/tracing` 为 root-only；`perf record -e sched:sched_switch` 报无权限读 tracefs，见文档 |
 | `tools/usertrace_probe.py` | **已验证（用户态替代，非内核采集）** | 30k 帧：总时延 mean 315.543 µs / P99.9 686.340 µs / max 1739.639 µs；真实时间戳 + 真实 socket 唤醒，7 跳语义为占位 |
+| `tools/linux_proc_collector.py` + `proc_ndjson_to_perfetto.py` | **已验证（Linux 2026-12-29，无 root，真实 OS 调度证据）** | `det_rt_demo` 采样 2.5 s / 50 ms：2.502 s、51 轮、80 行 NDJSON、2 个 tid（51 + 29 行）；Perfetto 83 个事件（80 `C` + 3 `M`，无 `X/s/f`/causal）；`tests/test_linux_proc_collector.py` 4/4；样本与复现见 [docs/evidence/README.md](docs/evidence/README.md)；**不是 GPU/DMA/CAN 证据或 7 跳 trace** |
 | `bpf/robo_causal.bpf.c`（真实加载） | 待 root / 真机 | 需 root 或 `CAP_BPF`+`CAP_PERFMON`，且 `unprivileged_bpf_disabled` 放宽；本次未加载成功 |
 | GPU 硬件时钟回归 | 待真机 | `fit_clock()` 只有合成数据单测（slope 1.0000005，残差 < 1 ns），无真实采样 |
 | Orin 端到端 | 未采集 | 本机无 Orin / 无 Jetson；board 板端流程与 `05_root_trace.sh` 已就绪，待上板 |
@@ -265,7 +280,7 @@ CSV 只有时间戳：完整帧比例可以由 `complete / frames` 算出，但�
 
 ### 板端 / root 采集的证据边界
 
-- 本机（Ubuntu 24.04 x86_64，无 root、无 GPU；2026-12-17 macOS 复跑）能证明的是：**编译通过、40 项断言、Agent 阶段 CLI 自检 11/11（仅格式 fixture）、合成分支（nominal/cache/preempt/queue/mixed/skew）、诊断正确性矩阵 9/9 自检、CSV 缺来源判定、Perfetto 导出、用户态探针、权限阻塞记录**。
+- 本机（Ubuntu 24.04 x86_64，无 root、无 GPU；2026-12-17 macOS 复跑）能证明的是：**编译通过、40 项断言、Agent 阶段 CLI 自检 13/13（仅格式 fixture，含阶段聚合）、合成分支（nominal/cache/preempt/queue/mixed/skew）、诊断正确性矩阵 9/9 自检、CSV 缺来源判定、Perfetto 导出、用户态探针、无 root `/proc` 调度采集器与 2026-12-29 真实 `det_rt_demo` 样本（OS 调度证据，非 GPU/DMA/7 跳）、权限阻塞记录**。
 - 不能证明的是：真实 eBPF 加载/attach、真实 PMU IPC/LLC、ftrace 短链、GPU 硬件时钟对时、Orin 端到端；这些都**待板端 root 采集**。
 - 板端采集后按 `board/out/<run>/BOARD-EVIDENCE.md` §6/§7/§8 与本仓 `docs/LINUX-VERIFY-2026-12-14.md` 回填；**未实际采到的来源保持未测 → `InsufficientEvidence`**，
   不得用占位 IPC/抢占/整帧延迟换一个“确定结论”。
@@ -277,11 +292,14 @@ include/robotrace/   7 个纯头文件库（event / histogram / clock_regress / 
                      causal_dag / trace_json / agent_trace）—— 全部 header-only，无 .cpp
 src/                 rtopt_cli（采集→报告→Perfetto）、chaos_bench（1kHz 抖动 A/B）
 tests/test_all.cpp   40 项自写断言 / 9 组（含 6 项来源标记与缺值判定 + 三层证据等级 + 应用排队/多因拒判 + 7 项 Agent 阶段时间线断言 + 动态直方图长样本断言），零测试框架
-tests/test_agent_trace_cli.py  Agent 阶段 CLI 端到端自检 11 例（std lib unittest：报告、Perfetto JSON、fail-closed、参数契约）
+tests/test_agent_trace_cli.py  Agent 阶段 CLI 端到端自检 13 例（std lib unittest：报告、阶段聚合、Perfetto JSON、fail-closed、参数契约）
+tests/test_linux_proc_collector.py  无 root /proc 调度采集器 + Perfetto 转换自检 4 例（需要 Linux /proc）
 tests/fixtures/agent_trace.ndjson  Agent 阶段 NDJSON 格式 fixture（完整链 / 缺阶段 / 只有起点边界；非真实采集）
 bpf/                 Linux CO-RE 探针源码 + 用户态 loader + Makefile + setup_libbpf.sh（无 root 本地构建 libbpf）
-tools/               perf_collector.c（PMU）+ usertrace_probe.py（无 root 用户态 7 跳探针）+ Makefile
+tools/               perf_collector.c（PMU）+ usertrace_probe.py（无 root 用户态 7 跳探针）+ linux_proc_collector.py（无 root /proc 调度证据）+ proc_ndjson_to_perfetto.py + Makefile
 docs/AGENT-TRACE.md  Agent 阶段输入 schema、示例、校验规则、缺失语义、Perfetto 约定与未验证边界
+docs/LINUX-PROC-COLLECTOR.md  /proc 调度证据采集器用法、字段口径、Perfetto 转换与边界
+docs/evidence/       2026-12-29 det_rt_demo 2.5 s 真实 /proc 样本 + Perfetto JSON + 复现说明
 docs/DESIGN.md       机器人智能体跨层分析定位、Agent 阶段部分时间线设计、旧 7 跳 DAG、门禁次序统计量、来源标记与缺值未知、sched_ext 6.12+ 与 5.15 回退
 docs/LINUX-VERIFY-2026-12-14.md   Linux 实测/阻塞/边界、与 §06 的对应、合回公开仓建议
 third_party/         本地 libbpf 源码与构建产物（.gitignore，不入库）

@@ -34,8 +34,10 @@ struct Args {
     bool synthetic{false};           // 必须显式 --synthetic；无参数不再默认跑合成器
     bool frames_given{false};
     bool trace_frames_given{false};
+    bool top_n_given{false};
     std::size_t frames{31000};       // 默认足够撑起 1-1e-4 分位的置信门禁
     std::size_t trace_frames{200};   // 轨迹只截前 200 帧，避免几十 MB 的 JSON
+    std::size_t top_n{5};            // Agent 报告慢步 Top-N 默认值
 };
 
 // 严格解析非负十进制计数：拒绝空串、符号、小数、尾随垃圾和 size_t 溢出。
@@ -59,11 +61,12 @@ void usage(std::FILE* out = stderr) {
                  "usage: rtopt_cli --synthetic [--frames N] [--trace out.json] [--trace-frames N]\n"
                  "                 [--profile nominal|cache|preempt|queue|mixed|skew]\n"
                  "       rtopt_cli --events in.csv [--trace out.json] [--trace-frames N]\n"
-                 "       rtopt_cli --agent-events in.ndjson [--trace out.json]\n"
+                 "       rtopt_cli --agent-events in.ndjson [--trace out.json] [--top-n N]\n"
                  "       rtopt_cli --help\n"
                  "  exactly one input is required: --synthetic (explicit), --events <csv>, or --agent-events <ndjson>.\n"
                  "  csv columns: ts_ns,frame_id,pid,cpu,hop   (hop = 0..6; legacy 7-hop path)\n"
                  "  --profile and --frames only apply to --synthetic; --trace-frames only applies to --synthetic/--events.\n"
+                 "  --top-n N only applies to --agent-events (default 5): number of slow steps ranked by elapsed_ns.\n"
                  "  --profile 只影响合成数据：nominal 正常尾延迟；cache 注入 200us 尾延迟 +\n"
                  "  IPC 2.20→0.85（零抢占）；preempt 注入抢占（preempt=1200, IPC 2.20→2.10）；\n"
                  "  queue 注入回调排队等待 500us（抢占=0、IPC 不变）；mixed 同时注入抢占、IPC 下降与排队；\n"
@@ -241,6 +244,14 @@ int main(int argc, char** argv) {
                 usage();
                 return 64;
             }
+        } else if (std::strcmp(argv[i], "--top-n") == 0 && i + 1 < argc) {
+            if (!parse_count(argv[++i], args.top_n)) {
+                std::fprintf(stderr,
+                             "rtopt_cli: --top-n requires a non-negative decimal integer within size_t "
+                             "(no signs, suffix or overflow)\n");
+                return 64;
+            }
+            args.top_n_given = true;
         } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             usage(stdout);
             return 0;
@@ -281,6 +292,10 @@ int main(int argc, char** argv) {
                      "steps)\n");
         return 64;
     }
+    if (args.top_n_given && args.agent_events == nullptr) {
+        std::fprintf(stderr, "rtopt_cli: --top-n only applies to --agent-events\n");
+        return 64;
+    }
 
     if (args.agent_events != nullptr) {
         // Agent 阶段部分时间线：独立数据接口。不构造 WindowStats、不调用 evaluate()、不输出因果 verdict，
@@ -297,7 +312,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "rtopt_cli: agent-events rejected: %s\n", err.c_str());
             return 65;
         }
-        const std::string report = robotrace::format_agent_report(runs, args.agent_events, event_count);
+        const std::string report =
+            robotrace::format_agent_report(runs, args.agent_events, event_count, args.top_n);
         std::fwrite(report.data(), 1, report.size(), stdout);
         if (args.trace != nullptr) {
             std::size_t bytes = 0;

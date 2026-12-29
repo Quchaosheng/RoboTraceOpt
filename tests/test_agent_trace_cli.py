@@ -260,6 +260,14 @@ class AgentTraceCliTest(unittest.TestCase):
              "--frames only applies to --synthetic"),
             (["--agent-events", "tests/fixtures/agent_trace.ndjson", "--trace-frames", "5"],
              "--trace-frames does not apply to --agent-events"),
+            (["--synthetic", "--top-n", "3"], "--top-n only applies to --agent-events"),
+            (["--events", "tests/fixtures/sample_events.csv", "--top-n", "3"],
+             "--top-n only applies to --agent-events"),
+            (["--agent-events", "tests/fixtures/agent_trace.ndjson", "--top-n", "abc"],
+             "requires a non-negative decimal integer"),
+            (["--agent-events", "tests/fixtures/agent_trace.ndjson", "--top-n", "-1"],
+             "requires a non-negative decimal integer"),
+            (["--agent-events", "tests/fixtures/agent_trace.ndjson", "--top-n"], "usage: rtopt_cli"),
             (["--synthetic", "--events", "tests/fixtures/sample_events.csv"],
              "conflicting inputs"),
             (["--events", "tests/fixtures/sample_events.csv", "--agent-events",
@@ -418,6 +426,155 @@ class AgentTraceCliTest(unittest.TestCase):
             r_a = next(e for e in incomplete if e["args"]["run_id"] == "rA")
             self.assertEqual(r_a["ts"], 1)  # 锚在首个真实观测边界（plan ts=1000ns）
             self.assertEqual(r_a["args"]["missing_phases"], "dispatch,execute,observe,verify")
+
+    def test_fixture_phase_latency_summary(self) -> None:
+        proc = run_cli("--agent-events", "tests/fixtures/agent_trace.ndjson")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = proc.stdout
+        self.assertIn(
+            "phase latency summary (ms; nearest-rank p50/p95 over present phases with end_ns; "
+            "missing phases excluded; present without end_ns counted as unknown_end_count, not 0):",
+            out,
+        )
+        table = parse_phase_latency_table(out)
+        self.assertEqual(
+            table["plan"],
+            {"present": "3", "missing": "0", "samples": "2", "unknown_end_count": "1",
+             "p50_ms": "4.000", "p95_ms": "10.000", "max_ms": "10.000"},
+        )
+        self.assertEqual(
+            table["validate"],
+            {"present": "2", "missing": "1", "samples": "1", "unknown_end_count": "1",
+             "p50_ms": "5.000", "p95_ms": "5.000", "max_ms": "5.000"},
+        )
+        self.assertEqual(
+            table["dispatch"],
+            {"present": "1", "missing": "2", "samples": "1", "unknown_end_count": "0",
+             "p50_ms": "5.000", "p95_ms": "5.000", "max_ms": "5.000"},
+        )
+        self.assertEqual(
+            table["execute"],
+            {"present": "2", "missing": "1", "samples": "2", "unknown_end_count": "0",
+             "p50_ms": "40.000", "p95_ms": "70.000", "max_ms": "70.000"},
+        )
+        self.assertEqual(
+            table["observe"],
+            {"present": "2", "missing": "1", "samples": "1", "unknown_end_count": "1",
+             "p50_ms": "5.000", "p95_ms": "5.000", "max_ms": "5.000"},
+        )
+        self.assertEqual(
+            table["verify"],
+            {"present": "1", "missing": "2", "samples": "1", "unknown_end_count": "0",
+             "p50_ms": "5.000", "p95_ms": "5.000", "max_ms": "5.000"},
+        )
+        self.assertIn(
+            "anomalous steps (missing phases):\n"
+            "  run-001 / step-2 : missing=validate,dispatch,verify\n"
+            "  run-002 / step-1 : missing=dispatch,execute,observe,verify\n",
+            out,
+        )
+        self.assertIn(
+            "slow steps top-5 (by step.elapsed_ns, descending; only steps with an observed end boundary are ranked):",
+            out,
+        )
+        self.assertIn("  1. run-001 / step-1  elapsed_ns=100000000 (100.000 ms)", out)
+        self.assertIn("  2. run-001 / step-2  elapsed_ns=50000000 (50.000 ms)", out)
+        self.assertIn("  counts: with_elapsed=2  listed=2  elapsed_unknown=1", out)
+        # 聚合摘要同样不能出现旧门禁行，也不能把 unknown 写成 0。
+        lines = out.splitlines()
+        self.assertFalse([line for line in lines if line.startswith(("verdict", "level", "gate"))])
+        self.assertNotIn("p50_ms=0", out)
+
+    def test_phase_latency_nearest_rank_unknown_and_top_n(self) -> None:
+        lines = []
+        # s01..s20：plan 耗时 1..20 ms；20 个样本的 nearest-rank p50=10ms、p95=19ms、max=20ms。
+        for i in range(1, 21):
+            ts = 1_000_000_000 + i * 100_000_000
+            lines.append(ndjson_line(
+                **agent_fields(run_id="r", step_id=f"s{i:02d}", phase="plan",
+                               ts_ns=ts, end_ns=ts + i * 1_000_000)
+            ))
+        # s21：plan 只有起点（unknown_end_count +1）；execute 5ms。
+        lines.append(ndjson_line(
+            **agent_fields(run_id="r", step_id="s21", phase="plan", ts_ns=5_000_000_000)
+        ))
+        lines.append(ndjson_line(
+            **agent_fields(run_id="r", step_id="s21", phase="execute",
+                           ts_ns=5_001_000_000, end_ns=5_006_000_000)
+        ))
+        # s22：只有 execute 2ms，plan 缺失（不参与时长统计）。
+        lines.append(ndjson_line(
+            **agent_fields(run_id="r", step_id="s22", phase="execute",
+                           ts_ns=6_000_000_000, end_ns=6_002_000_000)
+        ))
+        with tempfile.TemporaryDirectory(prefix="rtopt_agent_agg_") as tmp:
+            src = Path(tmp) / "agg.ndjson"
+            src.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            proc = run_cli("--agent-events", str(src))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            table = parse_phase_latency_table(proc.stdout)
+            self.assertEqual(
+                table["plan"],
+                {"present": "21", "missing": "1", "samples": "20", "unknown_end_count": "1",
+                 "p50_ms": "10.000", "p95_ms": "19.000", "max_ms": "20.000"},
+            )
+            self.assertEqual(
+                table["execute"],
+                {"present": "2", "missing": "20", "samples": "2", "unknown_end_count": "0",
+                 "p50_ms": "2.000", "p95_ms": "5.000", "max_ms": "5.000"},
+            )
+            # 无样本阶段：p50/p95/max 写 unknown，不补 0。
+            self.assertEqual(
+                table["validate"],
+                {"present": "0", "missing": "22", "samples": "0", "unknown_end_count": "0",
+                 "p50_ms": "unknown", "p95_ms": "unknown", "max_ms": "unknown"},
+            )
+            self.assertIn(
+                "  r / s21 : missing=validate,dispatch,observe,verify\n"
+                "  r / s22 : missing=plan,validate,dispatch,observe,verify\n",
+                proc.stdout,
+            )
+            self.assertIn("  1. r / s20  elapsed_ns=20000000 (20.000 ms)", proc.stdout)
+            self.assertIn("  5. r / s16  elapsed_ns=16000000 (16.000 ms)", proc.stdout)
+            self.assertIn("  counts: with_elapsed=22  listed=5  elapsed_unknown=0", proc.stdout)
+
+            # --top-n 可参数化：只列前 3 个，计数仍如实给出。
+            top3 = run_cli("--agent-events", str(src), "--top-n", "3")
+            self.assertEqual(top3.returncode, 0, top3.stderr)
+            self.assertIn("slow steps top-3", top3.stdout)
+            self.assertIn("  1. r / s20  elapsed_ns=20000000 (20.000 ms)", top3.stdout)
+            self.assertIn("  3. r / s18  elapsed_ns=18000000 (18.000 ms)", top3.stdout)
+            self.assertNotIn("  4. r / s17", top3.stdout)
+            self.assertIn("  counts: with_elapsed=22  listed=3  elapsed_unknown=0", top3.stdout)
+
+            # --top-n 0：不列慢步，但计数不丢。
+            top0 = run_cli("--agent-events", str(src), "--top-n", "0")
+            self.assertEqual(top0.returncode, 0, top0.stderr)
+            self.assertIn("slow steps top-0", top0.stdout)
+            self.assertIn("  none\n  counts: with_elapsed=22  listed=0  elapsed_unknown=0", top0.stdout)
+
+
+def parse_phase_latency_table(stdout: str) -> dict[str, dict[str, str]]:
+    lines = stdout.splitlines()
+    header_index = None
+    for i, line in enumerate(lines):
+        parts = line.split()
+        if parts and parts[0] == "phase" and "p50_ms" in parts and "unknown_end_count" in parts:
+            header_index = i
+            break
+    if header_index is None:
+        raise AssertionError(f"phase latency table header not found in:\n{stdout}")
+    header = lines[header_index].split()
+    table: dict[str, dict[str, str]] = {}
+    for line in lines[header_index + 1:]:
+        parts = line.split()
+        if not parts:
+            break
+        if len(parts) != len(header):
+            raise AssertionError(f"unexpected phase latency row: {line!r}")
+        table[parts[0]] = dict(zip(header[1:], parts[1:]))
+    return table
 
 
 if __name__ == "__main__":

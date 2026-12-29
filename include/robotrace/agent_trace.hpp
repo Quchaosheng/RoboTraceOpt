@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <istream>
 #include <limits>
@@ -11,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "robotrace/histogram.hpp"
 #include "robotrace/trace_json.hpp"
 
 namespace robotrace {
@@ -382,6 +384,163 @@ struct AgentRunTrace {
     std::uint64_t elapsed_ns{0};
 };
 
+// 阶段耗时聚合与异常步汇总（只读统计；不构造 WindowStats、不输出因果 verdict）：
+//   * present_count / missing_count：该阶段在多少个 step 里 present / missing；
+//   * duration_samples：present 且带 end_ns 的样本数，dur_ns = end_ns - ts_ns；
+//   * unknown_end_count：present 但没有 end_ns 的样本数（时长为 unknown，不补 0）；
+//   * 缺阶段不进入时长统计；duration_samples == 0 时 p50/p95/max 保持 unknown；
+//   * p50/p95 复用 histogram.hpp 的 nearest-rank 定义：升序样本下标 ceil(q*n)-1
+//     （q 截断到 [0,1]；n=2 时 p50 取较小值）。
+struct AgentPhaseLatencyStats {
+    std::size_t present_count{0};
+    std::size_t missing_count{0};
+    std::size_t duration_samples{0};
+    std::size_t unknown_end_count{0};
+    std::uint64_t p50_ns{0};
+    std::uint64_t p95_ns{0};
+    std::uint64_t max_ns{0};
+};
+
+struct AgentMissingStep {
+    std::string run_id;
+    std::string step_id;
+    std::vector<std::string> missing_phases;
+};
+
+struct AgentSlowStep {
+    std::string run_id;
+    std::string step_id;
+    std::uint64_t elapsed_ns{0};
+};
+
+struct AgentLatencySummary {
+    std::array<AgentPhaseLatencyStats, kAgentPhaseCount> phases{};
+    std::vector<AgentMissingStep> missing_steps;
+    std::vector<AgentSlowStep> slow_steps;  // 最多 top_n 条，按 elapsed_ns 降序
+    std::size_t elapsed_steps{0};           // 有 elapsed_ns 的 step 数
+    std::size_t unranked_steps{0};          // 无 end_ns、elapsed 为 unknown 的 step 数
+    std::size_t top_n{5};
+};
+
+// 只统计已有边界：慢步只对 step.has_elapsed 的 step 排名；同 elapsed 时按 run_id/step_id 字典序稳定排序。
+inline AgentLatencySummary summarize_agent_timeline(const std::vector<AgentRunTrace>& runs,
+                                                    std::size_t top_n = 5) {
+    AgentLatencySummary summary;
+    summary.top_n = top_n;
+    std::array<DynamicHistogram, kAgentPhaseCount> hist;
+    std::vector<AgentSlowStep> slow;
+    for (const AgentRunTrace& run : runs) {
+        for (const AgentStepTrace& step : run.steps) {
+            AgentMissingStep missing;
+            missing.run_id = run.run_id;
+            missing.step_id = step.step_id;
+            for (std::size_t p = 0; p < kAgentPhaseCount; ++p) {
+                const AgentPhaseSpan& span = step.phases[p];
+                AgentPhaseLatencyStats& st = summary.phases[p];
+                if (!span.present) {
+                    ++st.missing_count;
+                    missing.missing_phases.emplace_back(agent_phase_name(static_cast<AgentPhase>(p)));
+                    continue;
+                }
+                ++st.present_count;
+                if (span.has_end) {
+                    ++st.duration_samples;
+                    hist[p].record(span.end_ns - span.ts_ns);
+                } else {
+                    ++st.unknown_end_count;
+                }
+            }
+            if (!missing.missing_phases.empty()) {
+                summary.missing_steps.push_back(std::move(missing));
+            }
+            if (step.has_elapsed) {
+                ++summary.elapsed_steps;
+                slow.push_back(AgentSlowStep{run.run_id, step.step_id, step.elapsed_ns});
+            } else {
+                ++summary.unranked_steps;
+            }
+        }
+    }
+    for (std::size_t p = 0; p < kAgentPhaseCount; ++p) {
+        AgentPhaseLatencyStats& st = summary.phases[p];
+        if (st.duration_samples == 0) {
+            continue;
+        }
+        st.p50_ns = hist[p].quantile(0.50);
+        st.p95_ns = hist[p].quantile(0.95);
+        st.max_ns = hist[p].max();
+    }
+    std::sort(slow.begin(), slow.end(), [](const AgentSlowStep& a, const AgentSlowStep& b) {
+        if (a.elapsed_ns != b.elapsed_ns) return a.elapsed_ns > b.elapsed_ns;
+        if (a.run_id != b.run_id) return a.run_id < b.run_id;
+        return a.step_id < b.step_id;
+    });
+    if (slow.size() > top_n) {
+        slow.resize(top_n);
+    }
+    summary.slow_steps = std::move(slow);
+    return summary;
+}
+
+inline std::string format_agent_ms(std::uint64_t ns) {
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "%.3f", static_cast<double>(ns) / 1'000'000.0);
+    return std::string(buf);
+}
+
+// 追加在逐步明细之后，不改动原有报告段落；不发散到因果判断。
+inline std::string format_agent_latency_summary(const AgentLatencySummary& summary) {
+    std::string out;
+    out += "\nphase latency summary (ms; nearest-rank p50/p95 over present phases with end_ns; "
+           "missing phases excluded; present without end_ns counted as unknown_end_count, not 0):\n";
+    char line[256];
+    std::snprintf(line, sizeof line, "%-10s %8s %8s %8s %18s %10s %10s %10s\n", "phase", "present",
+                  "missing", "samples", "unknown_end_count", "p50_ms", "p95_ms", "max_ms");
+    out += line;
+    for (std::size_t p = 0; p < kAgentPhaseCount; ++p) {
+        const AgentPhaseLatencyStats& st = summary.phases[p];
+        const bool has_samples = st.duration_samples > 0;
+        const std::string p50 = has_samples ? format_agent_ms(st.p50_ns) : "unknown";
+        const std::string p95 = has_samples ? format_agent_ms(st.p95_ns) : "unknown";
+        const std::string mx = has_samples ? format_agent_ms(st.max_ns) : "unknown";
+        std::snprintf(line, sizeof line, "%-10s %8zu %8zu %8zu %18zu %10s %10s %10s\n",
+                      agent_phase_name(static_cast<AgentPhase>(p)), st.present_count, st.missing_count,
+                      st.duration_samples, st.unknown_end_count, p50.c_str(), p95.c_str(), mx.c_str());
+        out += line;
+    }
+
+    out += "\nanomalous steps (missing phases):\n";
+    if (summary.missing_steps.empty()) {
+        out += "  none\n";
+    } else {
+        for (const AgentMissingStep& m : summary.missing_steps) {
+            out += "  " + m.run_id + " / " + m.step_id + " : missing=";
+            for (std::size_t i = 0; i < m.missing_phases.size(); ++i) {
+                if (i != 0) out += ',';
+                out += m.missing_phases[i];
+            }
+            out += "\n";
+        }
+    }
+
+    out += "\nslow steps top-" + std::to_string(summary.top_n) +
+           " (by step.elapsed_ns, descending; only steps with an observed end boundary are ranked):\n";
+    if (summary.slow_steps.empty()) {
+        out += "  none\n";
+    } else {
+        for (std::size_t i = 0; i < summary.slow_steps.size(); ++i) {
+            const AgentSlowStep& s = summary.slow_steps[i];
+            out += "  " + std::to_string(i + 1) + ". " + s.run_id + " / " + s.step_id +
+                   "  elapsed_ns=" + std::to_string(s.elapsed_ns) + " (" + format_agent_ms(s.elapsed_ns) +
+                   " ms)\n";
+        }
+    }
+    out += "  counts: with_elapsed=" + std::to_string(summary.elapsed_steps) +
+           "  listed=" + std::to_string(summary.slow_steps.size()) +
+           "  elapsed_unknown=" + std::to_string(summary.unranked_steps) + "\n";
+    return out;
+}
+
 // 配对 + 校验（fail-closed）：
 //   * 按 (run_id, step_id) 字典序、phase 规范顺序排序（与输入行顺序无关）；
 //   * 同一 (run_id, step_id) 内 action_id / observation_id 必须一致，否则关联冲突；
@@ -530,7 +689,7 @@ inline bool build_agent_timeline(std::vector<AgentEvent> events, std::vector<Age
 }
 
 inline std::string format_agent_report(const std::vector<AgentRunTrace>& runs, const std::string& source,
-                                       std::size_t event_count) {
+                                       std::size_t event_count, std::size_t top_n = 5) {
     std::size_t step_count = 0;
     for (const AgentRunTrace& run : runs) {
         step_count += run.steps.size();
@@ -594,6 +753,8 @@ inline std::string format_agent_report(const std::vector<AgentRunTrace>& runs, c
             }
         }
     }
+    // 聚合摘要追加在逐步明细之后，原有输出行保持不动。
+    out += format_agent_latency_summary(summarize_agent_timeline(runs, top_n));
     return out;
 }
 
