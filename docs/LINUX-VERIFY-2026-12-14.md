@@ -18,6 +18,14 @@ ftrace 或 GPU 数据**。规划文档 §06 要求「先抓一条短链、隔离
 > 31 → 38（新增 7 项 Agent 时间线断言）/ 9 组，另有 `tests/test_agent_trace_cli.py` 9 个 CLI 端到端用例；
 > `tools/diagnosis_matrix.py` 仍为 9/9。下文 2.3 / 4.4 等处「忽略并提示」「默认 synthetic」等描述仅代表当时行为。
 
+> **2026-12-29 补记（无 root `/proc` 调度证据）**：新增 `tools/linux_proc_collector.py`（只读
+> `/proc/<pid>/task/<tid>/{schedstat,status,stat}` 与 `/proc/<pid>/stat`，导出每线程 NDJSON）与
+> `tools/proc_ndjson_to_perfetto.py`（只输出 Perfetto `M` 元数据 + `C` 计数器，不冒充 7 跳）。
+> 用法、字段口径与边界见 [LINUX-PROC-COLLECTOR.md](LINUX-PROC-COLLECTOR.md)；2026-12-29 对
+> `det-embodied-rt/build/det_rt_demo` 的 2.5 s 真实样本（80 行 / 2 tid）见
+> [evidence/README.md](evidence/README.md)。该适配器只提供 OS 调度层证据；本文记录的 eBPF / PMU /
+> ftrace 权限阻塞未改变，eBPF/ftrace 仍是需要 `CAP_BPF`/root 的增强源，旧 7 跳/门禁语义未改。
+
 本文件最初为 task-3（Linux 验证）所写；随后 task-5 按 §06 第 2 步修复了 4.4 发现的「CSV 占位归因」，
 相关语义、测试数（22→28）、30k CSV 结果与 CI 已在本文件中同步为修复后的最终状态。
 
