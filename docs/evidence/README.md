@@ -144,4 +144,54 @@ python3 tools/proc_ndjson_to_perfetto.py --input /tmp/sched_sleep.ndjson --outpu
 - **未测采样开销**：没有做采集开/关对照，不给出采集器 CPU/延迟影响百分比。
 - **未做跨机器比较**：本机一次样本，数值不应当作 Orin/GPU 或跨机器基线。
 
-相关文档：[`../LINUX-PROC-COLLECTOR.md`](../LINUX-PROC-COLLECTOR.md)（采集器用法与字段口径）。
+## 6. det-embodied-rt live trace → Agent 阶段证据（2026-12-29）
+
+`det_rt_act_runner --live --export-trace` 的 `CLOCK_MONOTONIC` 事件（1 kHz 控制线程 + ORT 推理
+线程）经 `tools/det_trace_to_agent_events.py` 转成 agent-events NDJSON 后，喂给 `rtopt_cli
+--agent-events` 生成 Perfetto JSON。原始 trace 在 `../det-embodied-rt/docs/evidence/`（8 s 一轮
+A/B 的 5 组），这里取 **前 2 s** 切片（`--max-duration-ms 2000`）以便入库：
+
+```bash
+zcat ../det-embodied-rt/docs/evidence/live_bound_idle.ndjson.gz > /tmp/live_bound_idle.ndjson
+python3 tools/det_trace_to_agent_events.py --input /tmp/live_bound_idle.ndjson \
+  --output /tmp/det-bound_idle-2s.agent.ndjson --max-duration-ms 2000
+./build/rtopt_cli --agent-events /tmp/det-bound_idle-2s.agent.ndjson \
+  --trace /tmp/det-bound_idle-2s.perfetto.json > /tmp/report.txt
+gzip -9 -c /tmp/det-bound_idle-2s.agent.ndjson > docs/evidence/det-bound_idle-2s.agent.ndjson.gz
+gzip -9 -c /tmp/det-bound_idle-2s.perfetto.json > docs/evidence/det-bound_idle-2s.perfetto.json.gz
+gzip -9 -c /tmp/report.txt > docs/evidence/det-bound_idle-2s.report.txt.gz
+```
+
+| 样本 | trace 事件 | 转换后 agent 事件 | tick / frame | 报告 phase 聚合（ms） | Perfetto 事件 |
+|---|---|---|---|---|---|
+| `bound_idle`（绑核 ctrl=2/infer=3，idle） | 23805 | 5718 | 2000 / 7 | plan p50 0.000 max 0.020；execute p50 0.000 p95 0.000 max 303.325；observe present 1704 / missing 303 max 0.003；validate/dispatch/verify 全 missing | 9733（X 5718 + i 2007 + M 2008） |
+| `bound_stress_infer`（推理核被 stress-ng 抢占） | 23466 | 5422 | 2000 / 4 | plan max 0.022；execute max 589.156；observe present 1414 / missing 590 max 0.004；validate/dispatch/verify 全 missing | 9431（X 5422 + i 2004 + M 2005） |
+
+说明：
+
+- `plan` / `execute` 是 1 kHz tick 的 instr 切片（多数 tick 差 1 ms → 显示取整后 0.000 ms；
+  p50/p95 用 nearest-rank）；`execute` 的 max 来自推理帧的 `infer_start → infer_end`（~303 ms idle，
+  被同核抢占 ~589 ms），**不是 tick 的 execute**；`observe` 缺失 303/590 对应 8 s 窗口内没有
+  `cmd_emit` 的 fail-closed 拍（前 2 s 切片内）。`validate`/`dispatch`/`verify` 不在 det trace 中，
+  保持 missing，不补 0。
+- `bound_idle` 与 `bound_stress_infer` 的 trace / agent / report / Perfetto 文件全部在本目录
+  （.gz）；report 是 `rtopt_cli --agent-events` 的完整 stdout（逐步明细 + 阶段聚合 + 异常步 +
+  慢步 Top-5），约 15k 行，gzip 后 ~80 KB。
+- 证据边界：这是 det 运行时真实 1 kHz 控制线程与 ORT 推理线程的 **CLOCK_MONOTONIC 事件**，
+  不是 LLM/工具调用或机器人技能执行的真实 agent 采集；转换只做 `plan`/`execute`/`observe`
+  三段边界配对，`validate`/`dispatch`/`verify` 全部 missing，不做因果归因。**未在 Perfetto
+  UI 打开渲染**（只验证 JSON 可解析与结构），不要把它当作已经过 Perfetto 目视确认。
+
+SHA-256：
+
+```text
+354a6687738ff1d04304e0881331aad90d63f318d2cf2f473a407fe70268f9a0  det-bound_idle-2s.agent.ndjson.gz
+85e441d530f5d8dbb70a57333f6a42d9e67e2e57af0b929339acc7dd08b23970  det-bound_idle-2s.perfetto.json.gz
+7a684e50de175cc157d52c2a3ef32f17d26cad0bcf720744ae44c9efb86529b8  det-bound_idle-2s.report.txt.gz
+196e70ab64e8d9085f61cb4e6fc4673dc02cc9f8446088f65fdafad8a92fb437  det-bound_stress_infer-2s.agent.ndjson.gz
+37ceccba4b6c8bd06029cb9108db79a2c95097a54dce843a496af8639a6c9ab2  det-bound_stress_infer-2s.perfetto.json.gz
+7b428951c1c29b818296f8e7ea89e09a8951c83aa0a2b01cd81e39a90771dd3b  det-bound_stress_infer-2s.report.txt.gz
+```
+
+相关文档：[`../LINUX-PROC-COLLECTOR.md`](../LINUX-PROC-COLLECTOR.md)（采集器用法与字段口径）、
+[`../AGENT-TRACE.md`](../AGENT-TRACE.md) §3.1（转换器与阶段映射）。

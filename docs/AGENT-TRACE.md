@@ -130,6 +130,41 @@ slow steps top-5 (by step.elapsed_ns, descending; only steps with an observed en
   counts: with_elapsed=2  listed=2  elapsed_unknown=1
 ```
 
+### 3.1 真实输入：从 `det-embodied-rt --export-trace` 转换（2026-12-29）
+
+`tools/det_trace_to_agent_events.py` 把 `det_rt_act_runner --live --export-trace out.ndjson`
+的 `CLOCK_MONOTONIC` 纳秒事件转成上面的 agent-events schema，作为一条**真实运行**（不是格式
+fixture）的 Agent 阶段输入：
+
+```bash
+python3 tools/det_trace_to_agent_events.py --input det_live.ndjson \
+  --output det.agent.ndjson [--max-duration-ms 2000]
+./build/rtopt_cli --agent-events det.agent.ndjson --trace det.perfetto.json
+```
+
+映射（只做边界配对，不改写时间戳、不补缺失）：
+
+| det 事件 | agent 阶段 |
+|---|---|
+| ctrl tick `servo_wake` → `rtc_tick.ts_ns` | `plan` |
+| ctrl tick `rtc_tick` 自身跨度 | `execute` |
+| ctrl tick `cmd_emit` 瞬时 | `observe`（只在命令真正下发时存在） |
+| infer frame `obs_capture` → `infer_start` | `plan`（`step_id=frame-NNNNNN`） |
+| infer frame `infer_start` → `infer_end` | `execute` |
+| infer frame `infer_end` → `publish` | `observe` |
+
+`validate` / `dispatch` / `verify` 不在 det trace 里，按缺失处理（`missing`，不补 0、不插值）。
+不完整的 tick/frame（缺关键边界）跳过并在转换摘要里计数（`dropped_ticks` / `dropped_frames`）；
+`ok:false` 的 `rtc_tick` 仍按时间边界参与（`ok` 不映射为阶段成败）。`--max-duration-ms N` 只保留
+首个事件后 N ms 内完整 step，用于生成短证据。输出 NDJSON 可直接喂给 `rtopt_cli --agent-events`，
+报告末尾的阶段聚合与慢步 Top-N 对所有 step 生效。
+
+2026-12-29 本机真实样本（trace 来自 `det-embodied-rt` 8 s live A/B，切片 2 s）：
+`bound_idle` → events=23805、agent_events=5718、ticks=2000、frames=7；
+`bound_stress_infer` → events=23466、agent_events=5422、ticks=2000、frames=4；
+样本与命令见 `docs/evidence/README.md` §6。这是 **det 1 kHz 控制循环与推理线程的真实
+`CLOCK_MONOTONIC` 事件**，不是 LLM/工具调用的真实 agent 数据；映射只覆盖 plan/execute/observe。
+
 ## 4. 配对与校验规则（fail-closed）
 
 1. 按 `(run_id, step_id)` 字典序（字节序）排序，再按规范阶段顺序排列；同一 step 内可乱序输入，
@@ -242,6 +277,7 @@ usage: rtopt_cli --synthetic [--frames N] [--trace out.json] [--trace-frames N]
 ./build.sh                                # 零告警；ALL PASS (40 checks)
 python3 tests/test_agent_trace_cli.py     # 13 个 CLI 端到端用例（含阶段聚合）
 python3 tests/test_linux_proc_collector.py  # 4 个无 root /proc 采集器 + Perfetto 转换用例
+python3 tests/test_det_trace_converter.py   # 2 个 det trace → agent-events 转换用例
 ./build/rtopt_cli --agent-events tests/fixtures/agent_trace.ndjson --trace /tmp/agent_trace.json
 python3 -c "import json; d=json.load(open('/tmp/agent_trace.json')); print(len(d['traceEvents']))"
 python3 tools/diagnosis_matrix.py         # 旧门禁自检 9/9，语义未变
@@ -258,8 +294,11 @@ execute p50=40.000 ms、p95=70.000 ms）、缺 `end_ns` 计 `unknown_end_count` 
 
 ## 9. 未验证边界
 
-- **没有真实 RUA 采集数据**：没有接入任何真实 agent / LLM / 工具调用 / 机器人框架；fixture 是
-  按本文 schema 手写的格式样例，不代表真实 agent 运行测量。
+- **没有真实 RUA/LLM/工具调用采集数据**：没有接入任何真实 agent / LLM / 工具调用 / 机器人框架；
+  `tests/fixtures/agent_trace.ndjson` 仍是手写格式样例。2026-12-29 起有一条来自
+  `det-embodied-rt` 1 kHz 控制循环 + ORT 推理线程的真实 `CLOCK_MONOTONIC` trace（见 §3.1 与
+  `docs/evidence/det-*.agent.ndjson.gz`），但它只映射 `plan`/`execute`/`observe`，不是 LLM 工具调用
+  或机器人技能执行测量；其余阶段缺失。
 - **不是自动归因**：没有因果边、没有干预/重复实验、没有 `WindowStats` measured 标记，不能据此
   给出「哪一阶段导致慢」的因果结论。
 - **未在 Perfetto UI 实际打开渲染**：只验证了 JSON 可被 `json.load` 解析与结构符合约定；本机没有
